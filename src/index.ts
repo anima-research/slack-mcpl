@@ -29,6 +29,8 @@
  *                       minutes.
  *   SLACK_SUBSCRIPTIONS_FILE - Optional: JSON file persisting ambient-channel
  *                       subscriptions across restarts
+ *   SLACK_PATH_UPLOADS - Optional: explicit JSON policy for local path inputs:
+ *                       restricted directories or trusted unrestricted mode
  *   SLACK_BACKSCROLL_LIMIT   - Optional: messages fetched for addressed delivery
  *                       before any accepted delivery in that conversation (default 50)
  */
@@ -48,7 +50,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const { useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction,
-    accessPolicy, pagination } =
+    accessPolicy, pagination, pathUploads } =
     startup.settings;
 
   // Connect Slack first: auth.test resolves the bot's identity, then Socket
@@ -57,6 +59,7 @@ async function main(): Promise<void> {
     accessPolicy, dmUsers, sendChannels, disableDms });
   const server = new SlackMcplServer(slack, {
     subscribeMemberChannels,
+    pathUploads,
   });
   await slack.start();
   console.error(
@@ -86,6 +89,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     setTimeout(() => process.exit(0), 5000).unref();
+    server.close();
     void slack.stop().finally(() => process.exit(0));
   };
   process.once('SIGTERM', shutdown);
