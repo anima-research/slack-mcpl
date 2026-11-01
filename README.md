@@ -142,18 +142,45 @@ failures retry after one minute; terminal refusals, shutdown and the fifth
 failure retire cleanup. Other emojis and other messages' ACKs are unchanged.
 
 `fetch_history` and `fetch_thread` include `reactions` on messages with reactions:
-`[{"name":"eyes","count":2,"own":true}]`. `count` is Slack's count, not the
-length of its potentially partial user list. `own: true` means that list includes
-this bot's user ID; `own: false` is emitted only when the bot is absent from a
-complete list. `own` is omitted when membership is unknown (a truncated or
-missing list without the bot, insufficient valid metadata, or unknown bot ID).
+`[{"name":"eyes","count":7,"own":true,"users":[{"id":"U2","name":"Alice"},{"id":"W3"},{"id":"UBOT"}],"usersUnknown":4}]`.
+`count` is Slack's count, not the length of its potentially partial user list.
+`own: true` means Slack's list includes this bot's user ID. `own: false` needs a
+known bot ID absent from a complete list: every entry a valid user ID, no ID
+repeated, and a valid `count` equal to the list's length. `own` is otherwise
+omitted, including when the bot ID is unknown or the list repeats an ID. Names never
+change identity or `own`; no actor is labelled "human".
+
+`users` contains authoritative Slack IDs matching `^[UW][A-Z0-9]+$`, in Slack's
+order, at most **50 entries per emoji**. `usersOmitted` counts locally omitted
+actor display entries beyond 50. `usersUnknown` counts actors Slack did not list:
+it is emitted only for a valid, unique source list and a non-negative safe integer
+`count` at least as large as that full source list, and only for a positive difference.
+Local capping never increases `usersUnknown`. Duplicate IDs retain Slack's order
+but make the data incomplete; they do not support exact arithmetic or a full-list
+claim. A malformed list (non-array or any invalid ID) is omitted in its entirety,
+keeping other valid fields. Missing/invalid/contradictory counts with a listed
+users array and duplicate IDs set `reactionsIncomplete: true`, without `usersUnknown`.
+An absent users field makes no identity/completeness claim.
+
+Cached `name` is optional, untrusted decoration, read only from the existing
+synchronous in-memory name cache. A cache miss gives the ID alone: **zero extra
+reactor-driven profile calls**, no profile expansion, emails, or cache dump.
+As a **narrow sanitising decision for this new decoration only**, omit (not truncate)
+a name that is missing, empty, equal to its ID, not a string, longer than **80
+UTF-16 code units**, or contains any C0/C1 control (including DEL), U+2028, U+2029,
+or a lone surrogate. Valid surrogate pairs are allowed. Existing author lookups
+and transport serialization are unchanged.
+
 Malformed reaction entries are skipped; invalid counts are omitted.
-`reactionsIncomplete: true` signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow `reactionsOmitted`.
-Only the first 20 valid reactions in
-Slack's order are listed per message; `reactionsOmitted` gives the number of
-valid reactions left out, when any.
-These fields count against `maxBytes`. Messages without reactions have no
-new fields. Live incoming messages and first-interaction backscroll stay unchanged.
+`reactionsIncomplete: true` signals malformed/inconsistent data in any of the
+message's reactions, including those past the 20-reaction cap, independently
+of Slack truncation (`usersUnknown`) and local caps (`usersOmitted` for actors,
+`reactionsOmitted` for emojis). Only the first 20 valid reactions in Slack's order
+are listed per message; `reactionsOmitted` gives the number of valid emojis left out.
+These fields count against the existing `maxBytes` budget, with unchanged whole-record
+holding, oversized-first-record errors, `byte_limit` and continuation behavior.
+Messages without reactions have no new fields. Live incoming messages and
+first-interaction backscroll stay unchanged.
 
 No `reactions:read` scope or extra API call is needed: the existing
 [history response includes reactions](https://docs.slack.dev/reference/methods/conversations.history/#message-types),

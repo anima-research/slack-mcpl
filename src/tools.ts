@@ -181,7 +181,11 @@ export const toolDefinitions: ToolDefinition[] = [
       'the same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
       '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
-      'reactionsIncomplete: true signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow reactionsOmitted.',
+      'Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; ' +
+      'names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. ' +
+      'A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. ' +
+      'reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; ' +
+      'it is distinct from usersUnknown, usersOmitted and reactionsOmitted.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -204,7 +208,11 @@ export const toolDefinitions: ToolDefinition[] = [
       'same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
       '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
-      'reactionsIncomplete: true signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow reactionsOmitted.',
+      'Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; ' +
+      'names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. ' +
+      'A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. ' +
+      'reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; ' +
+      'it is distinct from usersUnknown, usersOmitted and reactionsOmitted.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

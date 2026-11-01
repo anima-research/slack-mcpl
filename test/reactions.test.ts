@@ -35,8 +35,8 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     assert.notEqual(result.isError, true);
     const message = JSON.parse(result.content[0]!.text).messages[0];
     assert.equal(message.reactions.length, 20);
-    assert.deepEqual(message.reactions[0], { name: 'eyes', count: 7, own: true });
-    assert.deepEqual(message.reactions[1], { name: 'emoji_0', count: 3, own: false });
+    assert.deepEqual(message.reactions[0], { name: 'eyes', count: 7, own: true, users: [{ id: 'UBOT' }, { id: 'U2' }], usersUnknown: 5 });
+    assert.deepEqual(message.reactions[1], { name: 'emoji_0', count: 3, own: false, users: [{ id: 'U2' }, { id: 'U3' }, { id: 'U4' }] });
     assert.equal(message.reactionsOmitted, 3);
     // The invalid entries above are dropped and flagged.
     assert.equal(message.reactionsIncomplete, true);
@@ -226,7 +226,7 @@ for (const botId of [null, '', '   ', 123, {}]) {
     const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, botId as string | null, 'test');
     assert.equal(slack.botUserId, null);
     for (const result of [await slack.readHistory('C1', {}), await slack.readThread('C1', '1.0', {})]) {
-      assert.deepEqual(result.messages[0]!.reactions, [{ name: 'eyes', count: 1 }]);
+      assert.deepEqual(result.messages[0]!.reactions, [{ name: 'eyes', count: 1, users: [{ id: 'UBOT' }] }]);
     }
 });
 }
@@ -368,18 +368,18 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     assert.notEqual(result.isError, true);
     assert.equal(JSON.parse(result.content[0]!.text).messages[0].reactionsIncomplete, true);
     assert.deepEqual(JSON.parse(result.content[0]!.text).messages[0].reactions, [
-      { name: 'own_partial', count: 7, own: true },
-      { name: 'other_complete', count: 1, own: false },
-      { name: 'unknown_partial', count: 2 },
+      { name: 'own_partial', count: 7, own: true, users: [{ id: 'UBOT' }], usersUnknown: 6 },
+      { name: 'other_complete', count: 1, own: false, users: [{ id: 'U2' }] },
+      { name: 'unknown_partial', count: 2, users: [{ id: 'U2' }], usersUnknown: 1 },
       { name: 'unknown_missing', count: 2 },
       { name: 'unknown_string', count: 1 },
       { name: 'unknown_object', count: 1 },
-      { name: 'bad_string_count' },
-      { name: 'bad_infinite_count', own: true },
+      { name: 'bad_string_count', users: [{ id: 'U2' }] },
+      { name: 'bad_infinite_count', own: true, users: [{ id: 'UBOT' }] },
       { name: 'bad_fraction_count' },
       { name: 'bad_negative_count' },
       { name: 'bad_unsafe_count' },
-      { name: 'missing_count' },
+      { name: 'missing_count', users: [{ id: 'U2' }] },
     ]);
   });
   for (const reactions of [null, 'eyes', { length: 1 }, [null, 'eyes', {}, { name: 1 }, { name: '' }, { name: '  ' }]]) {
@@ -400,7 +400,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
 test('read tool descriptions expose reaction fields, cap and unknown ownership', () => {
   for (const name of ['fetch_history', 'fetch_thread']) {
     const description = toolDefinitions.find(t => t.name === name)!.description;
-    for (const term of ['reactions', 'reactionsOmitted', 'reactionsIncomplete', 'own', '20', 'unknown']) assert.ok(description.includes(term));
+    for (const term of ['reactions', 'reactionsOmitted', 'reactionsIncomplete', 'own', '20', 'unknown', 'users', 'usersOmitted', 'usersUnknown', '50', '80', 'cached']) assert.ok(description.includes(term));
   }
 });
 
@@ -646,7 +646,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     await initialize(h, false);
     const result = await call(h, name, { channelId: 'C1', ...(name === 'fetch_thread' ? { threadTs: '1.0' } : {}) });
     const message = JSON.parse(result.content[0]!.text).messages[0];
-    assert.deepEqual(message.reactions, [{ name: 'eyes', count: 1, own: true }]);
+    assert.deepEqual(message.reactions, [{ name: 'eyes', count: 1, own: true, users: [{ id: 'UBOT' }] }]);
     assert.equal(message.reactionsOmitted, undefined);
   });
 }
@@ -1294,7 +1294,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     const message = JSON.parse(result.content[0]!.text).messages[0];
     assert.equal(message.reactionsIncomplete, true);
     assert.equal(message.reactions.length, 20);
-    assert.deepEqual(message.reactions[0], { name: 'emoji_0', count: 1, own: true });
+    assert.deepEqual(message.reactions[0], { name: 'emoji_0', count: 1, own: true, users: [{ id: 'UBOT' }] });
     assert.equal(message.reactionsOmitted, 3, 'only valid reactions count as overflow');
   });
 }
