@@ -8,6 +8,7 @@ import { explainSlackError } from '../src/slack-errors.js';
 import { SlackMcplServer } from '../src/server.js';
 import { toolDefinitions } from '../src/tools.js';
 import { featureSetForTool } from '../src/feature-sets.js';
+import { SlackAccessPolicy, parseAccessPolicy } from '../src/access-policy.js';
 import { TOOL_CLASSES } from '../src/tool-classes.js';
 import { connectHost, harness, initialize, FULL_GRANT } from './harness.js';
 
@@ -37,11 +38,14 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     assert.deepEqual(message.reactions[0], { name: 'eyes', count: 7, own: true });
     assert.deepEqual(message.reactions[1], { name: 'emoji_0', count: 3, own: false });
     assert.equal(message.reactionsOmitted, 3);
+    // The invalid entries above are dropped and flagged.
+    assert.equal(message.reactionsIncomplete, true);
     assert.deepEqual(h.reads, [name === 'fetch_history' ? 'history:C1' : 'replies:C1:1.0']);
     assert.deepEqual(h.reactions, []);
   });
 
-  for (const reactions of [undefined, [], [{}, { name: '' }, { name: 42 }]]) {
+  // Invalid-only collections are flagged reactionsIncomplete (see "flags malformed reactions").
+  for (const reactions of [undefined, []]) {
     test(`${name} is byte-identical without reactions (${reactions === undefined ? 'absent' : reactions.length ? 'invalid-only' : 'empty'})`, async t => {
       const h = harness({ historyMessages: [{ ts: '1.0', text: 'hello', ...(reactions ? { reactions } : {}) }] });
       t.after(() => h.close());
@@ -362,6 +366,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     await initialize(h, false);
     const result = await call(h, name, { channelId: 'C1', ...(name === 'fetch_thread' ? { threadTs: '1.0' } : {}) });
     assert.notEqual(result.isError, true);
+    assert.equal(JSON.parse(result.content[0]!.text).messages[0].reactionsIncomplete, true);
     assert.deepEqual(JSON.parse(result.content[0]!.text).messages[0].reactions, [
       { name: 'own_partial', count: 7, own: true },
       { name: 'other_complete', count: 1, own: false },
@@ -377,8 +382,8 @@ for (const name of ['fetch_history', 'fetch_thread']) {
       { name: 'missing_count' },
     ]);
   });
-  for (const reactions of ['eyes', { length: 1 }, [null, 'eyes', { name: 1 }]]) {
-    test(`${name} ignores malformed reactions ${JSON.stringify(reactions)}`, async t => {
+  for (const reactions of [null, 'eyes', { length: 1 }, [null, 'eyes', {}, { name: 1 }, { name: '' }, { name: '  ' }]]) {
+    test(`${name} flags malformed reactions ${JSON.stringify(reactions)}`, async t => {
       const h = harness({ historyMessages: [{ ts: '1.0', reactions }] });
       t.after(() => h.close());
       await initialize(h, false);
@@ -387,6 +392,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
       const message = JSON.parse(result.content[0]!.text).messages[0];
       assert.equal(message.reactions, undefined);
       assert.equal(message.reactionsOmitted, undefined);
+      assert.equal(message.reactionsIncomplete, true);
     });
   }
 }
@@ -394,7 +400,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
 test('read tool descriptions expose reaction fields, cap and unknown ownership', () => {
   for (const name of ['fetch_history', 'fetch_thread']) {
     const description = toolDefinitions.find(t => t.name === name)!.description;
-    for (const term of ['reactions', 'reactionsOmitted', 'own', '20', 'unknown']) assert.ok(description.includes(term));
+    for (const term of ['reactions', 'reactionsOmitted', 'reactionsIncomplete', 'own', '20', 'unknown']) assert.ok(description.includes(term));
   }
 });
 
@@ -1187,4 +1193,108 @@ for (const wallStep of [-300_000, 0, 300_000]) {
     await flush();
     assert.equal(f.calls.filter(c => c.startsWith('remove:')).length, 3);
 });
+}
+
+test('two manual ACK removals serialize after a transient automatic failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let releaseAutomatic!: () => void;
+  let releaseManual!: () => void;
+  const automatic = new Promise<void>(r => { releaseAutomatic = r; });
+  const manual = new Promise<void>(r => { releaseManual = r; });
+  let attempts = 0;
+  let present = true;
+  const f = adapterFixture({ onRemove: async () => {
+    if (++attempts === 1) {
+      await automatic;
+      throw refusal('internal_error');
+    }
+    await manual;
+    if (!present) throw refusal('no_reaction');
+    present = false;
+  } });
+  t.after(async () => { releaseAutomatic(); releaseManual(); await f.slack.stop(); });
+  await f.slack.acknowledge('C1', '1.0');
+  t.mock.timers.tick(10 * 60 * 1000);
+  await flush();
+  // A single server serializes requests; exercise concurrent adapter callers directly.
+  const first = f.slack.removeReaction('C1', '1.0', 'eyes');
+  const second = f.slack.removeReaction('C1', '1.0', 'eyes');
+  const resultsPending = Promise.all([first, second]);
+  await flush();
+  assert.equal(attempts, 1, 'both callers join the automatic attempt');
+  releaseAutomatic();
+  await flush();
+  releaseManual();
+  const results = await resultsPending;
+  assert.deepEqual(results, [true, false], 'the joined caller reports already removed, not no_reaction');
+  assert.equal(attempts, 2, 'one automatic failure and one shared manual removal');
+  t.mock.timers.tick(20 * 60 * 1000);
+  await flush();
+  assert.equal(attempts, 2, 'successful removal retires the retry timer');
+});
+
+for (const authorized of [true, false]) {
+  test(`manual ACK removal retains cleanup across pending authorization (${authorized ? 'allowed' : 'denied'})`, async t => {
+    let release!: () => void;
+    const authorization = new Promise<void>(r => { release = r; });
+    let holdNextInfo = false;
+    let present = true;
+    const calls: string[] = [];
+    const web = {
+      conversations: { info: async () => {
+        calls.push('info');
+        const held = holdNextInfo;
+        holdNextInfo = false;
+        if (held) await authorization;
+        return { channel: { id: 'C1', is_im: false, is_mpim: false, is_private: false, is_member: held ? authorized : true } };
+      } },
+      reactions: {
+        add: async () => ({}),
+        remove: async () => {
+          calls.push('remove');
+          if (!present) throw refusal('no_reaction');
+          present = false;
+          return {};
+        },
+      },
+    } as unknown as SlackWebLike;
+    const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
+      undefined, undefined, false, 'eyes', ['channels:read', 'reactions:write'],
+      new SlackAccessPolicy(parseAccessPolicy({ writeChannels: ['C1'], dmUsers: [], readJoinedChannels: true })));
+    const h = connectHost(new SlackMcplServer(slack));
+    t.after(async () => { release(); await slack.stop(); await h.close(); });
+    await initialize(h, false);
+    await slack.acknowledge('C1', '1.0');
+    calls.length = 0;
+    holdNextInfo = true;
+    const removed = call(h, 'remove_reaction', args);
+    await flush();
+    assert.deepEqual(calls, ['info'], 'manual call waits for its fresh access check');
+    await slack.clearAck('C1', '1.0');
+    assert.deepEqual(calls, ['info', 'info', 'remove']);
+    release();
+    const result = await removed;
+    assert.equal(result.isError === true, !authorized);
+    if (authorized) assert.equal(result.content[0]!.text, 'Nothing changed: message 1.0 has no :eyes: reaction from this bot');
+    else assert.match(result.content[0]!.text, /^No reaction was removed: The bot is not in conversation 'C1'/);
+    assert.deepEqual(calls, ['info', 'info', 'remove'], 'no duplicate removal, and no authorization bypass');
+  });
+}
+
+for (const name of ['fetch_history', 'fetch_thread']) {
+  test(`${name} separates invalid entries from valid reaction overflow`, async t => {
+    const h = harness({ historyMessages: [{ ts: '1.0', reactions: [
+      null, 'eyes', {}, { name: '' }, { name: '  ' },
+      ...Array.from({ length: 23 }, (_, i) => ({ name: `emoji_${i}`, count: 1, users: ['UBOT'] })),
+    ] }] });
+    t.after(() => h.close());
+    await initialize(h, false);
+    const result = await call(h, name, { channelId: 'C1', ...(name === 'fetch_thread' ? { threadTs: '1.0' } : {}) });
+    assert.notEqual(result.isError, true);
+    const message = JSON.parse(result.content[0]!.text).messages[0];
+    assert.equal(message.reactionsIncomplete, true);
+    assert.equal(message.reactions.length, 20);
+    assert.deepEqual(message.reactions[0], { name: 'emoji_0', count: 1, own: true });
+    assert.equal(message.reactionsOmitted, 3, 'only valid reactions count as overflow');
+  });
 }

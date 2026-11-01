@@ -180,7 +180,8 @@ export const toolDefinitions: ToolDefinition[] = [
       'and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with ' +
       'the same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
-      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data).',
+      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
+      'reactionsIncomplete: true signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow reactionsOmitted.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -202,7 +203,8 @@ export const toolDefinitions: ToolDefinition[] = [
       `${PARENT_IDS}. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the ` +
       'same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
-      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data).',
+      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
+      'reactionsIncomplete: true signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow reactionsOmitted.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

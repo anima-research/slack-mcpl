@@ -570,6 +570,7 @@ export interface HistoryMessage {
   replyCount?: number;
   reactions?: Array<{ name: string; count?: number; own?: boolean }>;
   reactionsOmitted?: number;
+  reactionsIncomplete?: boolean;
   timestamp: Date;
   attachments: Array<PolicyFileRef | { name: string; mimeType?: string; url?: string; channelId?: never }>;
 }
@@ -2587,6 +2588,10 @@ export class SlackAdapter {
    *  best-effort ACK cleanup, reports Slack's refusal to the caller. Returns
    *  false when a joined cleanup confirmed absence, without another reactions.remove. */
   async removeReaction(channelId: string, ts: string, emoji: string): Promise<boolean> {
+    const name = reactionName(emoji);
+    // Keep the entry even if cleanup drops it while the fresh access check waits.
+    // Confirmed absence never bypasses either authorization check.
+    let entry = name === this.ackReaction ? this.ackPending.get(channelId)?.get(ts) : undefined;
     // The policy stack is optional on this branch. Admission also applies to
     // callers that only join cleanup and never send another Slack request.
     const policy = this as unknown as {
@@ -2596,8 +2601,10 @@ export class SlackAdapter {
     if (policy.hasAccessPolicy) await policy.requireWritableConversation(channelId, 'reactions:write', 'No reaction was removed');
     this.assertWritable(channelId, 'No reaction was removed');
     await this.assertNotDm(channelId, 'No reaction was removed');
-    const name = reactionName(emoji);
-    const entry = name === this.ackReaction ? this.ackPending.get(channelId)?.get(ts) : undefined;
+    entry ??= name === this.ackReaction ? this.ackPending.get(channelId)?.get(ts) : undefined;
+    // Cleanup that confirmed absence while the access check waited: nothing
+    // is left to remove, and no second request goes to Slack.
+    if (entry?.gone && entry.owner !== 'agent') return false;
     // Let an already-running automatic cleanup finish before the explicit call.
     while (entry?.removing || entry?.adopting) {
       await (entry.removing ?? entry.adopting);
@@ -2760,8 +2767,10 @@ export class SlackAdapter {
       // or consume the 20-entry cap; unknown counts and ownership stay absent.
       const reactions = Array.isArray(msg.reactions) ? msg.reactions.filter(
         (r): r is { name: string; count?: unknown; users?: unknown } =>
-          r !== null && typeof r === 'object' && !Array.isArray(r) && typeof r.name === 'string' && r.name !== '',
+          r !== null && typeof r === 'object' && !Array.isArray(r) && typeof r.name === 'string' && r.name.trim().length > 0,
       ) : [];
+      const reactionsIncomplete = msg.reactions !== undefined &&
+        (!Array.isArray(msg.reactions) || reactions.length !== msg.reactions.length);
       return {
       id,
       authorId: msg.user,
@@ -2769,6 +2778,7 @@ export class SlackAdapter {
       authorName: msg.user ? (this.userNameCache.get(msg.user) ?? msg.user) : (msg.username ?? 'bot'),
       content: formatMessageText(msg.text ?? '', texts[index], this.userNameCache),
       // Bound metadata per message; historyRecord includes it in maxBytes.
+      ...(reactionsIncomplete ? { reactionsIncomplete: true } : {}),
       ...(reactions.length ? {
         reactions: reactions.slice(0, 20).map((r) => {
           const count = typeof r.count === 'number' && Number.isSafeInteger(r.count) && r.count >= 0 ? r.count : undefined;

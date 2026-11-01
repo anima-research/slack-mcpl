@@ -147,7 +147,9 @@ length of its potentially partial user list. `own: true` means that list include
 this bot's user ID; `own: false` is emitted only when the bot is absent from a
 complete list. `own` is omitted when membership is unknown (a truncated or
 missing list without the bot, insufficient valid metadata, or unknown bot ID).
-Malformed reaction entries are skipped; invalid counts are omitted. Only the first 20 valid reactions in
+Malformed reaction entries are skipped; invalid counts are omitted.
+`reactionsIncomplete: true` signals a malformed reaction collection or dropped invalid entries, independently of valid-overflow `reactionsOmitted`.
+Only the first 20 valid reactions in
 Slack's order are listed per message; `reactionsOmitted` gives the number of
 valid reactions left out, when any.
 These fields count against `maxBytes`. Messages without reactions have no
@@ -728,8 +730,8 @@ page ceiling can end a cycle with an explicit incomplete result.
 With no access policy, these bounds change the following results from main's;
 other listing, directory and history results keep main's API, tool-text and
 log bytes, except that `fetch_history`, `fetch_thread` and the adapter's
-`fetchHistory` now include the `reactions`/`reactionsOmitted` fields described
-earlier in this README:
+`fetchHistory` now include the `reactions`/`reactionsOmitted`/`reactionsIncomplete`
+fields described earlier in this README:
 
 - `list_channels`: when `conversations.list` still offers a next cursor after
   `SLACK_CONVERSATION_PAGE_LIMIT` pages, the rows found so far come back with an
