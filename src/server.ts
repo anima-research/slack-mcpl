@@ -1880,8 +1880,9 @@ export class SlackMcplServer {
     }
 
     // Fetch context for addressed delivery before any accepted delivery in
-    // this conversation for this peer. A rejected delivery can fetch again;
-    // an accepted ambient delivery suppresses later initial backscroll.
+    // this conversation for this peer, unless the backscroll limit is 0. A
+    // rejected delivery can fetch again; an accepted ambient delivery
+    // suppresses later initial backscroll.
     // Auto-subscription and the watermark commit only in taken() below.
     if (!this.slack.hasAccessPolicy) this.ensureSubscriptionsLoaded();
     let isFirstInteraction = !this.forwardedWatermark.has(msg.channelId);
