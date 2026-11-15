@@ -30,7 +30,8 @@
  *   SLACK_SUBSCRIPTIONS_FILE - Optional: JSON file persisting ambient-channel
  *                       subscriptions across restarts
  *   SLACK_BACKSCROLL_LIMIT   - Optional: messages fetched for addressed delivery
- *                       before any accepted delivery in that conversation (default 50)
+ *                       before any accepted delivery in that conversation
+ *                       (0–1000; default 50; 0 = off)
  */
 
 import * as net from 'node:net';
@@ -48,7 +49,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const { useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction,
-    accessPolicy, pagination } =
+    accessPolicy, pagination, backscrollLimit } =
     startup.settings;
 
   // Connect Slack first: auth.test resolves the bot's identity, then Socket
@@ -57,6 +58,7 @@ async function main(): Promise<void> {
     accessPolicy, dmUsers, sendChannels, disableDms });
   const server = new SlackMcplServer(slack, {
     subscribeMemberChannels,
+    backscrollLimit,
   });
   await slack.start();
   console.error(
@@ -72,10 +74,11 @@ async function main(): Promise<void> {
       'These are configuration hints; conversation content reads and writes require fresh admission and scopes; send_dm opens the peer DM to learn its ID before exact destination admission, so a later refusal can leave that DM open. Local subscription edits do not perform Slack admission. ' +
       'find_user searches the workspace directory with users:read, outside conversation confinement.',
     );
+    console.error(`[slack-mcpl] backscroll: ${backscrollLimit === 0 ? 'off' : backscrollLimit}`);
   }
   else console.error(
     `[slack-mcpl] writes: ${sendChannels?.length ? `only ${sendChannels.join(', ')}` : 'anywhere'}; ` +
-      `DMs: ${disableDms ? 'off' : 'on'}`,
+      `DMs: ${disableDms ? 'off' : 'on'}; backscroll: ${backscrollLimit === 0 ? 'off' : backscrollLimit}`,
   );
 
   // Clear pending acknowledgement reactions and thread statuses before exiting,

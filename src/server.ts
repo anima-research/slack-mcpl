@@ -333,10 +333,12 @@ export class SlackMcplServer {
   private lastChannelId: string | null = null;
 
   /** How many backscroll messages to fetch for an addressed delivery when no
-   *  delivery in the conversation has yet been accepted. Read SLACK_BACKSCROLL_LIMIT
-   *  once on first use, sharing the result across server instances. */
+   *  delivery in the conversation has yet been accepted; zero disables it.
+   *  The CLI passes SLACK_BACKSCROLL_LIMIT parsed strictly at startup
+   *  (backscrollLimit); without that option, read SLACK_BACKSCROLL_LIMIT once
+   *  on first use, sharing the result across server instances. */
   private get backscrollLimit(): number {
-    return backscrollLimit ??= readBackscrollLimit();
+    return this.opts?.backscrollLimit ?? (backscrollLimit ??= readBackscrollLimit());
   }
 
   /** Conversations muted with unsubscribe_channel while every member channel
@@ -353,7 +355,7 @@ export class SlackMcplServer {
    */
   constructor(
     private slack: SlackAdapter,
-    private opts: { subscribeMemberChannels?: boolean } = {},
+    private opts: { subscribeMemberChannels?: boolean; backscrollLimit?: number } = {},
   ) {
     // Once for the server's life: the adapter keeps every handler it's
     // given, and each forwards to whichever connection is being served, so
