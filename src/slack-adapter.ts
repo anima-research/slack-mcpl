@@ -1330,16 +1330,17 @@ export class SlackAdapter {
       this.policyAddressedPending.clear();
     }
     this.flushAdmissionFailures();
-    for (const adopted of this.ackAdopted.values()) {
-      for (const timer of adopted.values()) clearTimeout(timer);
-    }
-    this.ackAdopted.clear();
     await Promise.all([this.hasAccessPolicy ? this.clearThreadStatuses() : this.resetThreadStatuses(), ...[...this.ackPending.keys()].map((c) => this.clearAck(c))]);
     // A removal that failed just before stop() began has armed its retry, and
     // the clear above only joined it. Nothing is tried again after a stop.
     for (const [channelId, pending] of [...this.ackPending]) {
       for (const [ts, entry] of [...pending]) this.dropAck(channelId, ts, entry);
     }
+    // An adoption joined above can finish while shutdown is waiting.
+    for (const adopted of this.ackAdopted.values()) {
+      for (const timer of adopted.values()) clearTimeout(timer);
+    }
+    this.ackAdopted.clear();
     if (this.socketStarted) {
       await this.socket.disconnect().catch(() => {});
       this.socketStarted = false;
