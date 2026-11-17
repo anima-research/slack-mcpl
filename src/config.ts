@@ -1,5 +1,6 @@
 import { paginationSettings, PAGE_SETTINGS, type PaginationLimits } from './pagination.js';
 import { parseAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
+import { toolDefinitions } from './tools.js';
 
 /** Parse an operator switch. An absent value is off; a present value must
  *  say yes or no so a broken environment template cannot disable a guard. */
@@ -20,6 +21,7 @@ export interface StartupSettings {
   appToken: string;
   dmUsers: string[] | undefined;
   sendChannels: string[] | undefined;
+  disabledTools: string[];
   disableDms: boolean;
   subscribeMemberChannels: boolean;
   ackReaction: string | undefined;
@@ -64,6 +66,11 @@ export function startupSettings(
   if (env.SLACK_SEND_CHANNELS !== undefined && sendChannels!.length === 0) {
     return { refusal: 'SLACK_SEND_CHANNELS is set but names no conversation; unset it to ' + (accessPolicy ? 'remove this additional write restriction' : 'allow writing anywhere') };
   }
+  const disabledTools = list(env.SLACK_DISABLED_TOOLS) ?? [];
+  const unknownTool = disabledTools.find(name => !toolDefinitions.some(tool => tool.name === name));
+  if (unknownTool !== undefined) {
+    return { refusal: `SLACK_DISABLED_TOOLS names an unknown tool: ${JSON.stringify(unknownTool)}` };
+  }
   let disableDms: boolean;
   let subscribeMemberChannels: boolean;
   try {
@@ -75,7 +82,7 @@ export function startupSettings(
   }
   const ackReaction = env.SLACK_ACK_REACTION?.replace(/:/g, '').trim() || undefined;
   return {
-    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction,
+    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disabledTools, disableDms, subscribeMemberChannels, ackReaction,
       ...(accessPolicy ? { accessPolicy } : {}) },
   };
 }
