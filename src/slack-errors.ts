@@ -346,7 +346,7 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
     // (assertRequestFits).
     return (
       `${lead}: this server gives each call ${CALL_SECONDS} seconds from when it reaches this server, and this one ` +
-      `had used ${err.usedSeconds} of them, waiting behind earlier calls or on its own earlier requests, so too ` +
+      `had used ${err.usedSeconds} of them, waiting behind earlier calls, on requests, or on background coordination, so too ` +
       // Its own request wasn't sent, but an upload's earlier bytes may have
       // left a file, which is removed before any retry (explainSlackError).
       `few were left to send this request to Slack. It wasn't sent${unshared ? '.' : ', so calling again is safe.'}` +
