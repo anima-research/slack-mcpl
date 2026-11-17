@@ -5,6 +5,7 @@
  * budget like every other request. Backscroll keeps the adapter's own pager.
  */
 import { setImmediate } from 'node:timers/promises';
+import { toolHint } from './tool-guidance.js';
 import { createHash } from 'node:crypto';
 import { MAX_MESSAGE_TEXT_APPEND, renderMessageText } from './message-text.js';
 import { isPolicyFileRef, policyFileNote } from './file-access.js';
@@ -124,15 +125,15 @@ export function refuseUnknownArguments(args: Record<string, unknown>, kind: Kind
 
 /** A read's arguments, checked before Slack is asked. */
 export type ReadOptions = ReturnType<typeof readOptions>;
-export function readOptions(args: Record<string, unknown>, kind: Kind, channelId: string, threadTs?: string) {
+export function readOptions(args: Record<string, unknown>, kind: Kind, channelId: string, threadTs?: string, toolEnabled: (name: string) => boolean = () => true) {
   refuseUnknownArguments(args, kind);
   if (!/^[CGD][A-Z0-9]+$/.test(channelId)) {
     throw refused(
       `channelId must be a Slack conversation id, such as C0123456789, and this call passed ${passed(channelId)}. ` +
-        `${CHANNEL_IDS}.`,
+        `${toolHint(CHANNEL_IDS, toolEnabled, "Copy channelId= from an incoming message")}.`,
     );
   }
-  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${PARENT_IDS}.`);
+  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${toolHint(PARENT_IDS, toolEnabled, 'Copy thread= from a reply, or id= from its parent')}.`);
   const limits = {} as Record<keyof typeof READ_LIMITS, number>;
   for (const [name, bounds] of Object.entries(READ_LIMITS)) {
     const value = args[name] === undefined
@@ -223,7 +224,7 @@ function cursorPosition(cursor: unknown, queryHash: string): string {
  *  references. Without it, an attachment with extra channelId metadata stays
  *  legacy; with it, a URL-less attachment that has a channelId renders as a
  *  policy reference (a "not downloadable" note when it has no file ID). */
-export function historyRecord(m: HistoryMessage, policyAttachments = false) {
+export function historyRecord(m: HistoryMessage, policyAttachments = false, attachmentToolEnabled = true) {
   return {
     id: m.id,
     ...(m.authorId ? { authorId: m.authorId } : {}),
@@ -237,7 +238,7 @@ export function historyRecord(m: HistoryMessage, policyAttachments = false) {
     ...(m.attachments.length > 0
       ? {
           attachments: m.attachments.map((a) =>
-            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — fetchable via fetch_attachment: ${urlShown(a.url)}` : ''}`,
+            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — ${attachmentToolEnabled ? 'fetchable via fetch_attachment' : 'attachment URL'}: ${urlShown(a.url)}` : ''}`,
           ),
         }
       : {}),
@@ -267,6 +268,7 @@ export interface ReadSource {
   page(at: string | undefined, limit: number): Promise<{ messages?: unknown; has_more?: unknown; response_metadata?: unknown }>;
   shape(messages: SlackHistoryMessage[]): Promise<HistoryMessage[]>;
   writable: boolean;
+  attachmentToolEnabled?: boolean;
   stopped(err: unknown): ReadStop | undefined;
   /** Explicit-policy reads render policy file references and omit shared message bodies. */
   policyAttachments?: boolean;
@@ -380,7 +382,7 @@ export async function readBounded(opts: ReadOptions, source: ReadSource): Promis
         if (scanned >= opts.maxScanned) { stopReason = 'scan_limit'; break pages; }
         const record = shaped.get(m);
         if (record) {
-          const returned = historyRecord(record, source.policyAttachments);
+          const returned = historyRecord(record, source.policyAttachments, source.attachmentToolEnabled);
           const bytes = Buffer.byteLength(toolResultJson(returned));
           if (skeleton + recordBytes + records.length + bytes > opts.maxBytes) {
             // Held back whole, and neither scanned nor matched here: the

@@ -74,11 +74,11 @@ async function main(): Promise<void> {
       'These are configuration hints; conversation content reads and writes require fresh admission and scopes; send_dm opens the peer DM to learn its ID before exact destination admission, so a later refusal can leave that DM open. Local subscription edits do not perform Slack admission. ' +
       'find_user searches the workspace directory with users:read, outside conversation confinement.',
     );
-    console.error(`[slack-mcpl] tools off: ${[...new Set(disabledTools)].join(', ') || 'none'}`);
+    console.error(`[slack-mcpl] tools off: ${disabledTools.join(', ') || 'none'}`);
   }
   else console.error(
     `[slack-mcpl] writes: ${sendChannels?.length ? `only ${sendChannels.join(', ')}` : 'anywhere'}; ` +
-      `DMs: ${disableDms ? 'off' : 'on'}; tools off: ${[...new Set(disabledTools)].join(', ') || 'none'}`,
+      `DMs: ${disableDms ? 'off' : 'on'}; tools off: ${disabledTools.join(', ') || 'none'}`,
   );
 
   // Clear pending acknowledgement reactions and thread statuses before exiting,

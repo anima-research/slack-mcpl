@@ -25,8 +25,8 @@ for (const legacy of [true, false]) test(`subscription and malformed-ID tool sur
     const description = tools.tools.find(tool => tool.name === name)!.description;
     assert.equal(description.includes('subject to access admission'), !legacy);
   }
-  assert.deepEqual(buildServerCapabilities(!legacy).featureSets, buildFeatureSets(!legacy));
-  const feature = buildFeatureSets(!legacy)['slack.subscriptions'].description!;
+  assert.deepEqual(buildServerCapabilities([], !legacy).featureSets, buildFeatureSets([], !legacy));
+  const feature = buildFeatureSets([], !legacy)['slack.subscriptions'].description!;
   assert.equal(feature.includes('subject to access admission'), !legacy);
   const call = async (name: string, args: Record<string, unknown> = {}) =>
     await h.host.sendRequest('tools/call', { name, arguments: args }) as { content: { text: string }[] };
