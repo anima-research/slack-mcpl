@@ -1,4 +1,3 @@
-import { toolHint } from './tool-guidance.js';
 /**
  * SlackAdapter — owns the Slack connection and all platform operations.
  *
@@ -30,6 +29,7 @@ import { SocketModeClient } from '@slack/socket-mode';
 import { associatedFile, FILE_ID, policyFileRefs, privateFileUrl, type PolicyFileRef } from './file-access.js';
 import { clock } from './clock.js';
 import { SlackAccessDenied, SlackAccessUnverified, SlackAccessGrantDenied, SlackFileAccessUnverified, SlackScopeEvidenceError, SlackAccessInputError, accessContextOriginalMessage, withAccessContext, SlackAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
+import { toolHint } from './tool-guidance.js';
 import { NOTHING_RETURNED, SLACK_TS, readBounded, readOptions, type HistoryReadResult, type ReadStop } from './history-read.js';
 import {
   formatSlackText,
