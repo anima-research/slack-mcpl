@@ -88,16 +88,16 @@ function policyRefusalReason(message: string, value: unknown): string {
   if (keys) {
     // Unknown key names are never echoed (one could be a pasted credential);
     // a known key with the wrong case is named by its correct spelling.
-    const known = ['readJoinedChannels', 'writeChannels', 'dmUsers', 'groupDms'];
+    const known = ['readJoinedChannels', 'writeChannels', 'dmUsers', 'groupDms', 'historyMembershipFallbackChannels'];
     const unknown = value !== null && typeof value === 'object' ? Object.keys(value).filter(key => !known.includes(key)) : [];
     const cased = known.filter(name => unknown.some(key => key.toLowerCase() === name.toLowerCase()));
     return `missing keys ${keys[1]}; ${unknown.length} unknown key${unknown.length === 1 ? '' : 's'}` +
       (cased.length ? ` (check the spelling of ${cased.join(', ')})` : '');
   }
-  const entry = /^(readJoinedChannels|writeChannels|dmUsers|groupDms)\[(\d+)\] rejected .*; expected (.+)$/.exec(m);
+  const entry = /^(readJoinedChannels|writeChannels|dmUsers|groupDms|historyMembershipFallbackChannels)\[(\d+)\] rejected .*; expected (.+)$/.exec(m);
   if (entry) return `${entry[1]}[${entry[2]}] must be ${entry[3]}`;
-  const field = /^(readJoinedChannels|writeChannels|dmUsers|groupDms) (must .+)$/.exec(m);
+  const field = /^(readJoinedChannels|writeChannels|dmUsers|groupDms|historyMembershipFallbackChannels) (must .+)$/.exec(m);
   if (field) return `${field[1]} ${field[2]}`;
   if (/^readJoinedChannels:false requires /.test(m)) return m;
-  return 'expected a JSON object with readJoinedChannels, writeChannels and dmUsers (and optional groupDms)';
+  return 'expected a JSON object with readJoinedChannels, writeChannels and dmUsers (and optional groupDms and historyMembershipFallbackChannels)';
 }

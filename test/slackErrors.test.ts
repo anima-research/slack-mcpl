@@ -28,6 +28,7 @@ import {
 import { SlackMcplServer } from '../src/server.js';
 import { toolDefinitions } from '../src/tools.js';
 import { connectHost, nonJsonSlackApiUrl, initialize, FULL_GRANT } from './harness.js';
+import { ownedTest } from './adapterAccessFixture.js';
 import { clientSays, fakeSlackApi, silentSlackApi, unreachableSlackApiUrl, type FakeSlackApi } from './slackApi.js';
 
 let api: FakeSlackApi;
@@ -784,5 +785,22 @@ test('caller-controlled scope and ID wording in legacy refusals is not a policy 
   for (const value of ['Slack scope metadata is unavailable', 'Invalid Slack conversation ID C1', 'Invalid Slack user ID U1']) {
     const failure = new Error(`Nothing was posted: this bot may write only to C1, and ${value} is not one of them`);
     assert.equal(explainSlackError(failure, { tool: 'send_message', args: { channelId: value } }), failure.message);
+  }
+});
+
+ownedTest('policy permission refusals preserve missing grants for file and history reads', async () => {
+  const { accessFixture, accessScopes } = await import('./adapterAccessFixture.js');
+  for (const grant of ['files:read', 'channels:history']) {
+    const f = accessFixture({ scopes: accessScopes.filter(scope => scope !== grant) });
+    const tool = grant === 'files:read' ? 'fetch_attachment' : 'fetch_history';
+    await assert.rejects(grant === 'files:read'
+      ? f.adapter.resolveFileDownload('C1', 'F1')
+      : f.adapter.readHistory('C1', {}), error => {
+      const text = explainSlackError(error, { tool, args: { channelId: 'C1', fileId: 'F1' } });
+      assert.ok(text.includes(grant), `name the permission to restore: ${text}`);
+      assert.match(text, /whoever runs this host/);
+      return true;
+    });
+    await f.adapter.stop();
   }
 });
