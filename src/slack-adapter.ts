@@ -27,6 +27,12 @@ import { WebClient, ErrorCode, LogLevel, type Logger, type WebAPICallResult, typ
 import { SocketModeClient } from '@slack/socket-mode';
 import { associatedFile, FILE_ID, policyFileRefs, privateFileUrl, type PolicyFileRef } from './file-access.js';
 import { clock } from './clock.js';
+import {
+  FAILED_WAIT_SECONDS,
+  computeWaitToAskAgain,
+  parseRetryAfterError,
+  type RetryWait,
+} from './retry-after.js';
 import { SlackAccessDenied, SlackAccessUnverified, SlackAccessGrantDenied, SlackFileAccessUnverified, SlackScopeEvidenceError, SlackAccessInputError, accessContextOriginalMessage, withAccessContext, SlackAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
 import { NOTHING_RETURNED, SLACK_TS, readBounded, readOptions, type HistoryReadResult, type ReadStop } from './history-read.js';
 import {
@@ -358,61 +364,34 @@ type AckEntry = {
   removing?: Promise<void>;
 };
 
-/** How long work no call waits on waits before asking Slack again after a
- *  failure that gives no Retry-After. */
-const FAILED_WAIT_SECONDS = 30;
-
 /** Why work no call waits on, such as channel registration, waits before
  *  asking Slack again after a request to `method`: Slack rate-limited it and
  *  asked for this many seconds (`limited`), or it failed in a way that can
  *  pass: in transit, with an HTTP error, by Slack's own failure, with an
  *  answer not in Slack's form, or by not being sent because its call was out
  *  of time (`failed`). */
-export interface SlackWait {
-  method: string;
-  seconds: number;
-  why: 'limited' | 'failed';
-  /** Independent candidate admission budget, when applicable. */
-  attempts?: number;
-}
+export type SlackWait = RetryWait;
 
 /** The wait before asking Slack again after `err` from a request to `method`,
  *  for work no call waits on; undefined when Slack's answer will be the same
  *  next time, or `err` isn't the client's. A request the host is waiting on
  *  waits out only a `limited` one, within its budget (SlackWebClient). */
 export function waitToAskAgain(err: unknown, method: string, policy = false): SlackWait | undefined {
-  if (policy && slackRefusal(err) === 'ratelimited') {
-    const seconds = retryAfterSeconds(err);
-    if (seconds !== undefined) return { method, seconds, why: 'limited' };
-  }
-  const e = err as { code?: unknown; retryAfter?: unknown } | null;
-  if (e?.code === ErrorCode.RateLimitedError && typeof e.retryAfter === 'number') {
-    return { method, seconds: e.retryAfter, why: 'limited' };
-  }
-  // A request its call's time left no room for can go out in a later call.
-  // Only a request made for a call can get it, and work no call waits on
-  // never does, so its wait is left at none.
-  if (err instanceof OutOfCallTime) return { method, seconds: 0, why: 'failed' };
-  const refused = slackRefusal(err);
-  if (policy && refused === 'ratelimited') return { method, seconds: retryAfterSeconds(err) ?? FAILED_WAIT_SECONDS, why: 'limited' };
-  const failedAtSlack = refused !== undefined && SLACK_FAILED.has(refused);
-  // An answer not in Slack's form shows nothing about what Slack did.
-  const unreadable = e?.code === ErrorCode.PlatformError && refused === undefined;
-  if (e?.code === ErrorCode.RequestError || e?.code === ErrorCode.HTTPError || failedAtSlack || unreadable) {
-    return { method, seconds: FAILED_WAIT_SECONDS, why: 'failed' };
-  }
-  return undefined;
+  return computeWaitToAskAgain(err, method, {
+    policy,
+    isOutOfCallTime: err instanceof OutOfCallTime,
+    slackRefusal: slackRefusal(err),
+  });
 }
 
 /** The seconds Slack asked a rate-limited request to wait: a 429's
- *  Retry-After, or one that came with a ratelimited refusal in an HTTP 200,
- *  which the client puts in its response_metadata. They're kept only as a
- *  safe integer, at most 16 digits of JSON, which bounds a read result's own
- *  bytes (history-read.ts), and not below 0. */
+ *  Retry-After (numeric seconds or RFC 9110 IMF-fixdate), or one that came
+ *  with a ratelimited refusal in an HTTP 200, which the client puts in its
+ *  response_metadata. They're kept only as a safe integer, at most 16 digits
+ *  of JSON, which bounds a read result's own bytes (history-read.ts), and not
+ *  below 0. */
 export function retryAfterSeconds(err: unknown): number | undefined {
-  const e = err as { code?: unknown; retryAfter?: unknown; data?: { response_metadata?: { retryAfter?: unknown } } } | null;
-  const seconds = e?.code === ErrorCode.RateLimitedError ? e.retryAfter : e?.data?.response_metadata?.retryAfter;
-  return Number.isSafeInteger(seconds) && (seconds as number) >= 0 ? (seconds as number) : undefined;
+  return parseRetryAfterError(err);
 }
 
 /** Why a read tool's page failing stops the read with what it has, rather
@@ -974,7 +953,7 @@ export function slackClients(
   return {
     auth: new WebClient(botToken, { timeout: SLACK_CLIENT_OPTIONS.timeout, logger: stderrLogger('auth.test'), ...api }),
     web: new SlackWebClient(botToken, { ...SLACK_CLIENT_OPTIONS, logger: stderrLogger('Web API'), ...api }),
-    socket: new SocketModeClient({ appToken, logger: stderrLogger('Socket Mode'), clientOptions: { ...api } }),
+    socket: new SocketModeClient({ appToken, logger: stderrLogger('Socket Mode'), clientOptions: { timeout: SLACK_CLIENT_OPTIONS.timeout, ...api } }),
   };
 }
 

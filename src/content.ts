@@ -71,7 +71,11 @@ const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 export function retryAfterSeconds(raw: string | null | undefined, now = Date.now()): number | undefined {
   const header = raw?.trim();
   if (!header) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(header)) return Math.ceil(Number(header));
+  if (/^\d+(?:\.\d+)?$/.test(header)) {
+    const seconds = Math.ceil(Number(header));
+    return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : undefined;
+  }
+  if (!Number.isFinite(now)) return undefined;
   const m = IMF_FIXDATE.exec(header);
   if (!m) return undefined;
   const [, weekday, day, month, year, hour, minute, second] = m;
@@ -79,7 +83,8 @@ export function retryAfterSeconds(raw: string | null | undefined, now = Date.now
   const date = new Date(at);
   if (date.getUTCFullYear() !== Number(year) || date.getUTCDate() !== Number(day) || date.getUTCMonth() !== MONTHS.indexOf(month) || date.getUTCHours() !== Number(hour)
     || date.getUTCMinutes() !== Number(minute) || date.getUTCSeconds() !== Number(second) || WEEKDAYS[date.getUTCDay()] !== weekday) return undefined;
-  return Math.max(0, Math.ceil((at - now) / 1000));
+  const seconds = Math.max(0, Math.ceil((at - now) / 1000));
+  return Number.isSafeInteger(seconds) ? seconds : undefined;
 }
 
 /**
@@ -308,8 +313,10 @@ export function formatSlackText(text: string, userNames: Map<string, string>): s
   // Broadcasts: <!here>, <!channel>, <!everyone>
   formatted = formatted.replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/g, '@$1');
 
-  // Links: <url|label> → label (url), <url> → url
-  formatted = formatted.replace(/<(https?:\/\/[^|>]+)\|([^>]*)>/g, '$2 ($1)');
+  // Links: <url|label> → label (url) when label is non-blank, else url; <url> → url
+  formatted = formatted.replace(/<(https?:\/\/[^|>]+)\|([^>]*)>/g, (_m, url: string, label: string) =>
+    label.trim().length > 0 ? `${label} (${url})` : url,
+  );
   formatted = formatted.replace(/<(https?:\/\/[^>]+)>/g, '$1');
 
   return unescapeSlack(formatted);
@@ -384,7 +391,11 @@ export async function resolveSlackUserNames(
   userIds: string[],
 ): Promise<Map<string, unknown>> {
   const failed = new Map<string, unknown>();
-  const unresolved = Array.from(new Set(userIds)).filter(id => id && !cache.has(id));
+  const unresolved = Array.from(
+    new Set(userIds.filter((id): id is string => typeof id === 'string').map((id) => id.trim()).filter(Boolean)),
+  ).filter((id) => !cache.has(id));
+  const nonBlank = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim().length > 0 ? value : undefined;
   // Chunked, not one big Promise.all — a busy channel can reference dozens of
   // distinct users, and an unbounded users.info fan-out runs into Slack's
   // rate limit for users.info.
@@ -392,8 +403,9 @@ export async function resolveSlackUserNames(
   for (let i = 0; i < unresolved.length; i += CONCURRENCY) {
     await Promise.all(unresolved.slice(i, i + CONCURRENCY).map(async (id) => {
       try {
-        const { user } = await client.users.info({ user: id });
-        cache.set(id, user?.profile?.display_name || user?.real_name || user?.name || id);
+        const res = await client.users.info({ user: id });
+        const user = res?.user;
+        cache.set(id, nonBlank(user?.profile?.display_name) ?? nonBlank(user?.real_name) ?? nonBlank(user?.name) ?? id);
       } catch (err) {
         // Slack's own answer is in data.error (the client's platform error),
         // when its code is in Slack's form.
@@ -470,6 +482,9 @@ export async function fetchSlackHistory(
   },
 ): Promise<{ messages: SlackHistoryMessage[]; truncated: boolean; stopReason?: 'message_limit' | 'page_limit' }> {
   const maxPages = pageLimit(params.maxPages === undefined ? DEFAULT_PAGINATION.backscroll : params.maxPages, 'maxPages');
+  if (!Number.isFinite(params.maxMessages) || params.maxMessages <= 0) {
+    return { messages: [], truncated: false };
+  }
   let pages = 0;
   const collected: SlackHistoryMessage[] = [];
   let cursor: string | undefined;
@@ -491,11 +506,20 @@ export async function fetchSlackHistory(
     // isn't a message with a placeable timestamp, a non-string or repeated
     // cursor is refused, never shaped or treated as the end.
     if (params.rejectCursorCycles) {
-      const problem = pageProblem(result.messages, result.response_metadata?.next_cursor as unknown, cursors, isHistoryRow);
+      const problem = pageProblem(result?.messages, result?.response_metadata?.next_cursor as unknown, cursors, isHistoryRow);
       if (problem) throw new Error(`No backscroll context was returned: ${HISTORY_PAGE_REFUSALS[problem]}`);
     }
-    collected.push(...((result.messages ?? []) as SlackHistoryMessage[]));
-    cursor = result.response_metadata?.next_cursor || undefined;
+    const rows = Array.isArray(result?.messages) ? (result.messages as SlackHistoryMessage[]) : [];
+    const remaining = params.maxMessages - collected.length;
+    if (rows.length > remaining) {
+      collected.push(...rows.slice(0, remaining));
+      truncated = true;
+      stopReason = 'message_limit';
+      cursor = undefined;
+      break;
+    }
+    collected.push(...rows);
+    cursor = result?.response_metadata?.next_cursor || undefined;
     if (cursor && collected.length >= params.maxMessages) {
       truncated = true;
       stopReason = 'message_limit';
