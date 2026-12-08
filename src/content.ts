@@ -419,6 +419,7 @@ export interface SlackHistoryMessage {
   root?: { thread_ts?: string; ts?: string };
   reply_count?: number;
   bot_id?: string;
+  reactions?: unknown;
   // Raw Slack metadata stays permissive for legacy embedders; policyFileRefs validates IDs.
   files?: Array<{ id?: unknown; name?: string; mimetype?: string; url_private?: string }>;
 }

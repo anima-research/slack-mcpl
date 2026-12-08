@@ -102,6 +102,7 @@ const CALLS: Array<[tool: string, lead: string, writes: boolean]> = [
   ['edit_message', "The message wasn't changed", true],
   ['delete_message', 'Nothing was deleted', true],
   ['add_reaction', 'No reaction was added', true],
+  ['remove_reaction', 'No reaction was removed', true],
   ['fetch_history', 'No messages were returned', false],
   ['fetch_thread', 'No messages were returned', false],
   ['list_channels', 'Nothing was listed', false],
@@ -374,7 +375,7 @@ test("Slack's own failure: a read is tried again, a write's outcome is unknown a
   );
   assert.match(
     await explain('internal_error', 'add_reaction', { channelId: 'C14', messageId: '1.2', emoji: 'eyes' }),
-    /whether the reaction was added is unknown .*Adding it again is safe: if it's there, add_reaction says so and changes nothing\./s,
+    /whether the reaction was added is unknown .*Adding it again will not duplicate the reaction: if it's there, add_reaction reports success\./s,
   );
   const unavailable = await explain('service_unavailable', 'send_message', { channelId: 'C14' });
   assert.match(unavailable, /whether the message was posted is unknown\. Check fetch_history/);
@@ -599,6 +600,15 @@ test("a request its call's deadline left no time for says it wasn't sent, and th
     ),
     text,
   );
+  // Only the reaction tools can spend call time on the automatic ACK's add or
+  // removal; every other tool keeps main's wording.
+  for (const tool of ['find_user', 'list_channels', 'fetch_history', 'add_reaction', 'remove_reaction']) {
+    const why = explainSlackError(new OutOfCallTime('users.list', 16), { tool, args: { channelId: 'C1', messageId: '1.0', emoji: 'eyes' } });
+    const waited = tool.endsWith('_reaction')
+      ? 'waiting behind earlier calls, on requests, or on background coordination'
+      : 'waiting behind earlier calls or on its own earlier requests';
+    assert.ok(why.includes(`had used 16 of them, ${waited}, so too few were left`), `${tool}: ${why}`);
+  }
   const listing = explainSlackError(new OutOfCallTime('conversations.list', 20), { tool: 'list_channels', args: {} });
   assert.match(
     listing,
