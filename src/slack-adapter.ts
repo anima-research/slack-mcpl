@@ -1300,7 +1300,7 @@ export class SlackAdapter {
         if (done.msg) for (const [index, handler] of this.messageHandlers.entries()) {
           if (this.stopping) { this.dropAtStop(next.event, `at shutdown before handler ${index + 1} of ${this.messageHandlers.length}`); break; }
           try {
-            if (done.msg[HISTORY_MEMBERSHIP_PROOF]) this.assertDeliveryFallbackAllowed(done.msg.channelId);
+            if (done.msg[HISTORY_MEMBERSHIP_PROOF]) this.assertHistoryProofAllowed(done.msg.channelId);
             await handler(done.msg);
           }
           catch (error) { droppedEvent(next.event, `handler failed: ${policyFailureSummary(error)}`); break; }
@@ -1451,9 +1451,15 @@ export class SlackAdapter {
       if (!isCurrent()) throw new Error('A newer registration superseded this one');
     };
     checkCurrent();
-    if (this.accessPolicy && this.conversationTypes().length && this.readableTypes().length === 0) {
-      // Scope refresh is part of background admission too: use the same
-      // classified waits and retry ceiling as the pinned proofs below.
+    // Without fallback pins this is main's refresh: only once scopes are known
+    // (unknown scopes are asked for once, below). With pins configured it also
+    // runs while they are unknown, since the report can make pins eligible.
+    if (this.accessPolicy && this.conversationTypes().length && this.readableTypes().length === 0
+        && (Array.isArray(this.scopes) || this.accessPolicy.configuresHistoryMembershipFallback)) {
+      // With fallback pins, scope refresh is part of their background admission:
+      // use the same five-try ceiling as the pinned proofs below. Without pins it
+      // keeps the registration waiter's own budget.
+      const pinBudget = this.accessPolicy.historyMembershipFallbacks(this.scopes).length > 0;
       for (let attempts = 0; ; attempts++) {
         checkCurrent();
         try {
@@ -1463,8 +1469,8 @@ export class SlackAdapter {
         } catch (err) {
           checkCurrent();
           const wait = waitToAskAgain(err, 'auth.test', this.hasAccessPolicy);
-          if (!wait || !waitOut || attempts >= 4) throw err;
-          await waitOut({ ...wait, attempts: 5 }, attempts + 1);
+          if (!wait || !waitOut || (pinBudget && attempts >= 4)) throw err;
+          await waitOut(pinBudget ? { ...wait, attempts: 5 } : wait, attempts + 1);
         }
       }
     }
@@ -1482,6 +1488,14 @@ export class SlackAdapter {
       const ids = new Set([...knownPins, ...more]);
       return ids.size ? { skippedKnown: ids.size, ...(knownPins.size ? { skippedKnownPins: knownPins.size } : {}) } : {};
     };
+    // A foreground pin that can't be checked ends the scan as a paged candidate
+    // does: the proven pins, why it stopped, and no synthetic rows once a
+    // metadata grant (channels:read) has been learned, as below.
+    const pinStop = (stop: NonNullable<SlackListing['admissionStop']>): SlackListing => {
+      if (this.scopes?.includes('channels:read')) { pinned.length = 0; knownPins.clear(); }
+      return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(),
+        ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1, admissionStop: stop };
+    };
     for (const id of this.accessPolicy?.historyMembershipFallbacks(this.scopes) ?? []) {
       checkCurrent();
       if (!this.accessPolicy!.usesHistoryMembershipFallback(id, this.scopes)) break;
@@ -1492,13 +1506,8 @@ export class SlackAdapter {
         const slot = await this.paceEventAdmission(id, { addressed: false }, waitOut ? undefined : latestRequestStart() ?? Infinity);
         checkCurrent();
         if (!slot && !waitOut) {
-          // As for a paged candidate: return the proven pins, saying why the scan stopped.
           const cooldown = this.admissionCooldownUntil - clock.monotonic();
-          // A metadata grant learned during the wait invalidates synthetic pins, as below.
-          if (this.scopes?.includes('channels:read')) { pinned.length = 0; knownPins.clear(); }
-          return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(),
-            ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1,
-            admissionStop: cooldown > 0 ? { reason: 'rate_limited', retryAfterSeconds: cooldown / 1000 } : { reason: 'call_deadline' } };
+          return pinStop(cooldown > 0 ? { reason: 'rate_limited', retryAfterSeconds: cooldown / 1000 } : { reason: 'call_deadline' });
         }
         if (!slot) {
           failedPins.add(id);
@@ -1523,7 +1532,8 @@ export class SlackAdapter {
           // registration isolates exhausted candidates, just like metadata admission.
           const unverifiable = !!wait || err instanceof OutOfCallTime;
           const code = slackRefusal(err);
-          if (!waitOut && wait?.why === 'limited') return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(), ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1 };
+          if (!waitOut && wait?.why === 'limited') return pinStop({ reason: 'rate_limited', ...(Number.isFinite(wait.seconds) ? { retryAfterSeconds: wait.seconds } : {}) });
+          if (!waitOut && err instanceof OutOfCallTime) return pinStop({ reason: 'call_deadline' });
           if (!waitOut && ['invalid_auth', 'not_authed', 'token_revoked', 'account_inactive'].includes(code ?? '')) throw err;
           const stale = (err instanceof SlackAccessDenied && err.authoritative && !(err instanceof SlackAccessGrantDenied)) || ['not_in_channel', 'channel_not_found', 'invalid_channel_id'].includes(code ?? '');
           if (!waitOut && (unverifiable || !stale)) throw err;
@@ -1535,8 +1545,8 @@ export class SlackAdapter {
     }
     // A scope change can also land between the last pin and this continuation.
     if (this.scopes?.includes('channels:read')) { pinned.length = 0; knownPins.clear(); }
-    // Keep unresolved pin failures across scope restarts, but reconcile each
-    // ID when the metadata scan retries it successfully or definitively denies it.
+    // Keep unresolved pin failures across scope restarts. A definitive denial
+    // reconciles the ID; a metadata success does so only if its row is returned.
     let types = this.readableTypes();
     if (this.accessPolicy && Array.isArray(this.scopes) && types.length === 0) return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.conversationTypes(), ...skipped(), ...(admissionFailures + failedPins.size ? { admissionFailures: admissionFailures + failedPins.size } : {}) };
     let out: SlackConversationInfo[] = [...pinned];
@@ -1548,15 +1558,22 @@ export class SlackAdapter {
     const cursors = new Set<string>();
     const names = { waitOut };
     let pages = 0;
-    const listing = (truncation?: PageTruncation): SlackListing => ({
-      conversations: this.accessPolicy ? out.filter(row => {
+    const listing = (truncation?: PageTruncation): SlackListing => {
+      const conversations = this.accessPolicy ? out.filter(row => {
         const needed = rowScopes.get(row.id);
         return (!needed || this.scopes?.includes(needed)) && (!this.rejectedPrivatePins.has(row.id) || !this.accessPolicy?.usesHistoryMembershipFallback(row.id, this.scopes));
-      }) : out, leftOut: this.conversationTypes().filter((type) => !types.includes(type)),
-      ...skipped(skippedKnown),
-      ...(truncation ? { truncation } : {}),
-      ...(admissionFailures + failedPins.size ? { admissionFailures: admissionFailures + failedPins.size } : {}),
-    });
+      }) : out;
+      // A failed pin stays failed until its metadata row is actually returned:
+      // a later restart or grant withdrawal can discard that row again.
+      const returned = new Set(conversations.map(row => row.id));
+      const failures = admissionFailures + [...failedPins].filter(id => !returned.has(id)).length;
+      return {
+        conversations, leftOut: this.conversationTypes().filter((type) => !types.includes(type)),
+        ...skipped(skippedKnown),
+        ...(truncation ? { truncation } : {}),
+        ...(failures ? { admissionFailures: failures } : {}),
+      };
+    };
     // A listing keeps its types while it pages, so a cursor keeps its meaning,
     // and starts over whenever the types the token can read change. Once
     // Slack has reported scopes, legacy observations only grow; policy mode
@@ -1604,8 +1621,9 @@ export class SlackAdapter {
       // A concurrent grant can land during page admission even with a next
       // cursor. Reconcile seeded pins before continuing or returning at the
       // page cap; startOver clears synthetic/checked state, not pages used.
-      // Policy only: main's unset listing asks for its next page first.
-      if (this.accessPolicy) startOver();
+      // Only with fallback pins configured: without them main's listing asks
+      // for its next page first, and so does this one.
+      if (this.accessPolicy?.configuresHistoryMembershipFallback) startOver();
       if (this.accessPolicy && Array.isArray(this.scopes) && types.length === 0) return listing();
       if (pages >= this.pagination.conversations) {
         // Refresh diagnostics; listing() also filters rows under withdrawn scopes.
@@ -1745,7 +1763,6 @@ export class SlackAdapter {
             console.error(`[slack-mcpl] Registration candidate ${typeof raw?.id === "string" && /^[CGD][A-Z0-9]{1,80}$/.test(raw.id) ? raw.id : "unknown"} skipped: admission failed; count is incomplete: ${policyFailureSummary(err)}`);
           }
           if (!admitted) continue;
-          failedPins.delete(raw.id!);
           raw = admitted;
         }
         checkCurrent();
@@ -1848,6 +1865,15 @@ export class SlackAdapter {
     if (this.accessPolicy.usesHistoryMembershipFallback(channelId, this.scopes)) {
       this.accessPolicy.requireScope(this.scopes, 'channels:history');
     }
+  }
+
+  /** The veto for an operation already admitted by a history proof. That
+   * proof needed channels:history, so a withdrawal still vetoes even when the
+   * same report grants channels:read and moves the pin to metadata. */
+  assertHistoryProofAllowed(channelId: string): void {
+    if (!this.accessPolicy) return;
+    this.assertDeliveryFallbackAllowed(channelId);
+    this.accessPolicy.requireScope(this.scopes, 'channels:history');
   }
 
   /** Fresh exact metadata, or fresh history success for operator-attested public
@@ -2346,6 +2372,8 @@ export class SlackAdapter {
 
   /** File argument/provenance mode follows the construction-time policy. */
   get hasAccessPolicy(): boolean { return this.accessPolicy !== undefined; }
+  /** History fallback pins are configured, whether or not they are eligible now. */
+  get configuresHistoryFallback(): boolean { return !!this.accessPolicy?.configuresHistoryMembershipFallback; }
   get hasHistoryFallbackPins(): boolean { return !!this.scopes?.includes('channels:history') && !!this.accessPolicy?.historyMembershipFallbacks(this.scopes).some(id => !this.rejectedPrivatePins.has(id)); }
   /** Provenance originates only in this adapter's upload ticket response, never caller pairs. */
   private policyUploads = new Map<string, string>();
@@ -2384,7 +2412,7 @@ export class SlackAdapter {
       this.accessPolicy!.requireScope(this.scopes, 'files:read');
       const admission = await this.readAccessConversation(channelId);
       const file = await this.readAssociatedFile(channelId, fileId);
-      if (admission[HISTORY_MEMBERSHIP_PROOF]) this.assertDeliveryFallbackAllowed(channelId);
+      if (admission[HISTORY_MEMBERSHIP_PROOF]) this.assertHistoryProofAllowed(channelId);
       return privateFileUrl(file);
     });
   }
@@ -2462,7 +2490,7 @@ export class SlackAdapter {
         this.accessPolicy.requireScope(this.scopes, 'files:write');
         this.assertNoKnownDeliveryRefusal(channelId);
       }
-      if (admission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertDeliveryFallbackAllowed(channelId);
+      if (admission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertHistoryProofAllowed(channelId);
       await this.postFileBytes(url, file.data);
     } catch (err) {
       throw left(err, false);
@@ -2470,7 +2498,9 @@ export class SlackAdapter {
     if (this.accessPolicy) {
       try {
         const sharingAdmission = await this.requireWritableConversation(channelId, 'files:write', 'Nothing was shared');
-        if (sharingAdmission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertDeliveryFallbackAllowed(channelId);
+        // The upload was admitted by a history proof even if sharing switched to
+        // metadata: a channels:history withdrawal still refuses the share.
+        if (admission?.[HISTORY_MEMBERSHIP_PROOF] || sharingAdmission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertHistoryProofAllowed(channelId);
       }
       catch (err) {
         throw left(err, false);
@@ -2653,7 +2683,7 @@ export class SlackAdapter {
       if (this.policyUploads.get(fileId) !== channelId) throw new SlackAccessDenied('File deletion requires a recorded upload to this conversation');
       await this.readAssociatedFile(channelId, fileId);
       this.accessPolicy.requireScope(this.scopes, 'files:write');
-      if (admission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertDeliveryFallbackAllowed(channelId);
+      if (admission?.[HISTORY_MEMBERSHIP_PROOF]) this.assertHistoryProofAllowed(channelId);
     }
     // Global deletion: other shares are affected too, even when this target is authorized.
     await this.web.files.delete({ file: fileId });
@@ -2680,8 +2710,8 @@ export class SlackAdapter {
    *  with shapeHistory. */
   async readHistory(channelId: string, args: Record<string, unknown>): Promise<HistoryReadResult> {
     const opts = readOptions(args, 'history', channelId);
-    await this.requireHistoryConversation(channelId, NOTHING_RETURNED);
-    return readBounded(opts, {
+    const admission = await this.requireHistoryConversation(channelId, NOTHING_RETURNED);
+    const result = await readBounded(opts, {
       policyAttachments: this.hasAccessPolicy,
       strictPages: this.hasAccessPolicy,
       page: (at, limit) => this.web.conversations.history({
@@ -2700,14 +2730,17 @@ export class SlackAdapter {
       writable: this.canWrite(channelId),
       stopped: readStop,
     });
+    // A private receipt or channels:history withdrawal can land while pages are read.
+    if (admission?.[HISTORY_MEMBERSHIP_PROOF]) await withAccessContext(NOTHING_RETURNED, async () => this.assertHistoryProofAllowed(channelId));
+    return result;
   }
 
   /** fetch_thread's read, as readHistory's, paging forward through one
    *  thread from its parent. */
   async readThread(channelId: string, threadTs: string, args: Record<string, unknown>): Promise<HistoryReadResult> {
     const opts = readOptions(args, 'thread', channelId, threadTs);
-    await this.requireHistoryConversation(channelId, NOTHING_RETURNED);
-    return readBounded(opts, {
+    const admission = await this.requireHistoryConversation(channelId, NOTHING_RETURNED);
+    const result = await readBounded(opts, {
       policyAttachments: this.hasAccessPolicy,
       strictPages: this.hasAccessPolicy,
       page: (at, limit) => this.web.conversations.replies({
@@ -2718,6 +2751,9 @@ export class SlackAdapter {
       writable: this.canWrite(channelId),
       stopped: readStop,
     });
+    // A private receipt or channels:history withdrawal can land while pages are read.
+    if (admission?.[HISTORY_MEMBERSHIP_PROOF]) await withAccessContext(NOTHING_RETURNED, async () => this.assertHistoryProofAllowed(channelId));
+    return result;
   }
 
   /** Channel-level history, oldest-first, for backscroll. Thread replies

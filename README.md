@@ -562,7 +562,10 @@ Only when `channels:read` is absent, each operation first requires
 `ok: true`. Its content is discarded; no proof is cached. Slack response scope metadata is learned. The synthetic label is the channel ID. Metadata, history/thread reads,
 backscroll, writes, ACKs and status all recheck admission. A continuation checks
 again; proof requests are outside data-page budgets. From the first operation after the server learns `channels:read`, the
-normal metadata path wins, even after refusal. Other scope/file gates remain.
+normal metadata path wins, even after refusal. An operation a history proof already admitted
+is still refused at its later checks (before returning history or thread content, before file
+bytes, sharing or deletion, and before event delivery) once `channels:history` is withdrawn, even
+if the same scope report grants `channels:read`. Other scope/file gates remain.
 
 **History budget:** compound operations (such as rollback or replacing a thread status) perform multiple admissions. each admission costs one extra `conversations.history`
 request, in addition to data pages, except `upload_file`, which costs two:
@@ -589,9 +592,10 @@ absent. Once it is available, pins require normal metadata readmission; an
 exhausted listing page budget can leave them omitted until a later listing.
 A terminal stale-pin refusal omits only that pin, with aggregate admission
 diagnostics; later operations
-still fail closed. Candidate rate limits return collected rows with an explicit incomplete notice; other transient/deadline failures propagate in foreground calls. Background
+still fail closed. Candidate rate limits and call-deadline stops return collected rows with an explicit incomplete notice; other transient failures propagate in foreground calls. Background
 registration retries each pin at most five times, then skips and counts that
-candidate without discarding other registrations. Unset fallback is behavior-identical to the normal policy path.
+candidate without discarding other registrations. With the fallback unset or empty, no history proof is
+made, and the listing tool descriptions and `refresh_channels` registration status are those of explicit policy without it.
 
 Scope grants still apply. Unknown scope metadata refuses startup; known
 limited grants diagnose missing capabilities and deny affected operations.
@@ -697,13 +701,17 @@ handling, or at the timeout, whichever is first. An in-flight request can still 
 
 Background registration announces the eligible subset and logs incomplete
 enumeration, separately from host acceptance. `refresh_channels` marks partial
-scans with `truncated: true` and reports unresolved page-limited or failed-candidate background enumeration in
-`registration.enumerationIncomplete` (reason `page_limit` or `admission_failed`,
-with the relevant counts). Type/scope restarts retain unresolved failed pin-proof counts until the scan admits or definitively denies that pin,
+scans with `truncated: true` and reports unresolved **page-limit-only** background enumeration in
+`registration.enumerationIncomplete`; a subsequent complete scan clears that
+status. This flag does not describe give-up, cursor-cycle or other registration
+errors. With `historyMembershipFallbackChannels` configured, it also reports
+failed-candidate background enumeration as reason `admission_failed` with the
+failed count; when one registration both skips candidates and reaches the page
+limit, that reason replaces `page_limit` (stderr still logs both). Type/scope restarts retain unresolved failed pin-proof counts until the scan returns that pin or definitively denies it,
 because they retry page candidates but not the pin loop; incompleteness is
 conservative until another scan retries those pins. A subsequent scan without page truncation or failed
 candidates clears that status even when some conversation types remain outside
-the token’s scopes. This flag does not describe arbitrary whole-scan errors. `visible` counts conversations observed in that scan. Under a policy,
+the token’s scopes. `visible` counts conversations observed in that scan. Under a policy,
 a refresh also counts already-registered IDs it saw but did not recheck, and
 says how many.
 A repeated listing or refresh starts over, **not** at a continuation cursor, and

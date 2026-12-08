@@ -99,5 +99,5 @@ function policyRefusalReason(message: string, value: unknown): string {
   const field = /^(readJoinedChannels|writeChannels|dmUsers|groupDms|historyMembershipFallbackChannels) (must .+)$/.exec(m);
   if (field) return `${field[1]} ${field[2]}`;
   if (/^readJoinedChannels:false requires /.test(m)) return m;
-  return 'expected a JSON object with readJoinedChannels, writeChannels and dmUsers (and optional groupDms and historyMembershipFallbackChannels)';
+  return 'expected a JSON object with readJoinedChannels, writeChannels and dmUsers (and optional groupDms)';
 }

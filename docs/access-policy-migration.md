@@ -49,8 +49,10 @@ their page), or inbound events with a non-public `channel_type`, are excluded
 from history fallback for the process lifetime. Missing event markers cannot
 prove visibility. Once channels:read is known, normal metadata decides. From the first operation after the server learns channels:read, fresh
 conversations.info metadata wins; proof responses and auth.test refreshes on
-listings without readable types can teach the scope; an info refusal never triggers history fallback. Stale pins are
-omitted without ending listing of other admitted conversations. Candidate rate limits return collected rows with an explicit incomplete notice; other transient
+listings without readable types can teach the scope; an info refusal never triggers history fallback.
+An operation a history proof already admitted is still refused at its later checks once
+channels:history is withdrawn, even if the same scope report grants channels:read. Stale pins are
+omitted without ending listing of other admitted conversations. Candidate rate limits and call-deadline stops return collected rows with an explicit incomplete notice; other transient
 proof failures still fail foreground listing rather than look complete. Background
 registration retries each pin at most five times, then skips and counts exhausted
 candidates without discarding other registrations.
@@ -162,7 +164,7 @@ Page-count limits apply equally in legacy and explicit-policy mode. A normal
 limit stop returns eligible partial results with an explicit incomplete signal;
 it is not a cursor-cycle, rate-limit or authorization error. Fresh admission,
 per-candidate retries and the five-page MPIM membership proof remain unchanged.
-Page-limit incompleteness is reported in logs and refresh status. Candidate admission skips are also retained as registration enumerationIncomplete with reason admission_failed and their failed count; a page-limited refresh retains that earlier status. Enumeration request failures are logged separately; a repeated
+Page-limit incompleteness is reported in logs and refresh status; candidate admission skips and enumeration failures are logged but are not retained as refresh registration status at this layer. With historyMembershipFallbackChannels configured, candidate admission skips are instead retained as registration enumerationIncomplete with reason admission_failed and their failed count, which then replaces a page_limit status from the same registration (both stay in the logs); a page-limited refresh retains that earlier status. A repeated
 refresh starts over and need not reach missing conversations. Truncated
 backscroll may omit older context and is not a complete archive. Complete
 valid responses below all limits retain their normal complete results. Without a policy, the only intended difference is the explicit bounded incomplete-result contract, including partial backscroll; main directory validation and cursor behavior are otherwise retained. See README's **Bounded pagination**
@@ -209,6 +211,6 @@ and yield to addressed inbound work. Descriptors are announced only after the
 scan completes; 100 candidates take at least about 119 seconds before listing
 and response costs or contention. Refresh refuses while registration is active.
 
-Unresolved fallback-pin proofs remain counted across listing type/scope restarts until that scan successfully admits or definitively denies the pin,
+Unresolved fallback-pin proofs remain counted across listing type/scope restarts until that scan returns or definitively denies the pin,
 which retry page candidates but not the pin loop. A later healthy scan can
 clear that conservative incompleteness without requiring channels:read.

@@ -184,6 +184,11 @@ export class SlackAccessPolicy {
     return [...this.historyFallbackChannels];
   }
 
+  /** Whether any fallback pin is configured for joined-channel reads, whatever the scopes. */
+  get configuresHistoryMembershipFallback(): boolean {
+    return this.readJoinedChannels && this.historyFallbackChannels.size > 0;
+  }
+
   /** Configuration identity is independent of whether the fallback is active. */
   namesHistoryMembershipFallback(channelId: string): boolean {
     return this.historyFallbackChannels.has(channelId);

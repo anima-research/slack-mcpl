@@ -6,7 +6,11 @@
   groups:read reaches their page, or by non-public inbound channel_type markers,
   are excluded from history fallback for the process lifetime. Normal metadata
   decides once channels:read is learned.
-  Unset is unchanged. Normal metadata takes precedence once its scope is learned.
+  Unset or empty makes no history proof and keeps explicit policy's listing
+  tool descriptions and refresh registration status as they were.
+  Normal metadata takes precedence once its scope is learned; an operation a
+  history proof already admitted is still refused at its later checks once
+  channels:history is withdrawn, even if channels:read arrives in the same report.
   Terminal stale pins are isolated; transient proof failures remain retryable
   and failed proof before a write reports that nothing was posted.
   Channel proofs share conversations.history quota; thread data uses conversations.replies quota. Inbound local policy vetoes and the
@@ -19,10 +23,10 @@
   Background pin registration retries transient auth scope-refresh failures.
   Exhausted or retired pin proofs are counted as incomplete registration without losing other admitted registrations. Background pin attempts, including retries, share the inbound admission scheduler.
   Uploads cost two proofs: before uploading bytes and before sharing.
-- Foreground candidate rate limits retain collected rows with an explicit incomplete notice. Other non-stale proof failures can refuse the entire listing and name
+- Foreground candidate rate limits and call-deadline stops retain collected rows with an explicit incomplete notice, saying which stopped the scan. Other non-stale proof failures can refuse the entire listing and name
   the required repair. Candidate-local stale/access refusals are isolated and
   other admitted conversations can still be returned. Background candidate-local
-  failures, including missing_scope, are skipped and counted. Unresolved pin failures remain counted across type/scope restarts, which do not retry the pin loop; a restarted metadata scan can reconcile a pin by successful admission or definitive denial; foreground
+  failures, including missing_scope, are skipped and counted. Unresolved pin failures remain counted across type/scope restarts, which do not retry the pin loop; a restarted metadata scan reconciles a pin only by returning it or definitively denying it; foreground
   authentication refusals still fail the listing.
 - refresh_channels skips pins already registered with the host before their history proof, counting them as seen rather than freshly admitted; their operations still prove access. A foreground pin that cannot get an admission slot within the call stops the scan with the call-deadline (or rate-limit) notice, like a paged candidate.
 - Explicit policy also changes list_channels/refresh_channels descriptions and includeNonMember schema guidance, subscription tool descriptions and advertised

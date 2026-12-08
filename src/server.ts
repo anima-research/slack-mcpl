@@ -496,7 +496,7 @@ export class SlackMcplServer {
    *  connection has no host to register conversations with. Neither changes
    *  during a connection, as a grant can. */
   private offeredTools() {
-    return toolDefinitions.map(t => policySubscriptionTool(policyListingTool(t, this.slack.hasAccessPolicy), this.slack.hasAccessPolicy)).filter((t) =>
+    return toolDefinitions.map(t => policySubscriptionTool(policyListingTool(t, this.slack.hasAccessPolicy, this.slack.configuresHistoryFallback), this.slack.hasAccessPolicy)).filter((t) =>
       (t.name !== 'send_dm' || this.slack.dmsWritable) && (t.name !== 'refresh_channels' || this.mcplEnabled)).map((t) =>
         t.name === 'fetch_attachment' && this.slack.hasAccessPolicy ? {
           ...t,
@@ -1283,7 +1283,8 @@ export class SlackMcplServer {
         : await this.slack.listConversations(false, waitOut);
       const { conversations: convs, admissionFailures, truncation } = listing;
       if (!isCurrent()) return;
-      this.registrationIncomplete = admissionFailures ? { reason: 'admission_failed', failed: admissionFailures } : truncation;
+      // Fallback pins only: without them main stores page truncation alone.
+      this.registrationIncomplete = admissionFailures && this.slack.configuresHistoryFallback ? { reason: 'admission_failed', failed: admissionFailures } : truncation;
       if (admissionFailures) console.error(`[slack-mcpl] Conversation registration incomplete: ${admissionFailures} candidate(s) skipped after failed admission; enumerated ${convs.length} eligible conversations. ` +
         `Transient failures may clear on retry: ask the connected agent to refresh channels or reconnect the host to rerun registration. ` +
         `Lasting access refusals require you to restore the Slack grant or membership, or check the configured policy, before trying again.`);
@@ -1929,7 +1930,7 @@ export class SlackMcplServer {
         meta = await this.deliveryLookup(this.slack.getConversationMeta(msg.channelId, true),
           `delivery admission for message ${msg.id} in ${msg.channelId}`,
           'retaining original admission only for classified transient Slack failures');
-        if (meta?.[HISTORY_MEMBERSHIP_PROOF]) this.slack.assertDeliveryFallbackAllowed(msg.channelId);
+        if (meta?.[HISTORY_MEMBERSHIP_PROOF]) this.slack.assertHistoryProofAllowed(msg.channelId);
         if (meta === undefined || (meta === null && !msg.isDM)) throw new TypeError('Final admission returned no result');
       } catch (err) {
         try {

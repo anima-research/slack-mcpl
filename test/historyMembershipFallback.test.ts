@@ -194,12 +194,13 @@ const terminal = () => Object.assign(new Error('not_in_channel'), { code: ErrorC
 for (const error of [rateLimit(), new OutOfCallTime('conversations.history', 30),
   Object.assign(new Error('offline'), { code: ErrorCode.RequestError }),
   Object.assign(new Error('ratelimited'), { code: ErrorCode.PlatformError, data: { error: 'ratelimited' } })]) {
-  test(`pinned listing marks rate limits incomplete and propagates other failures: ${error.message}`, async () => {
+  test(`pinned listing marks rate limits and deadlines incomplete and propagates other failures: ${error.message}`, async () => {
     const h = fixture(); h.fail(error);
-    if (error.message === 'limited' || error.message === 'ratelimited') {
+    if (error.message === 'limited' || error.message === 'ratelimited' || error instanceof OutOfCallTime) {
       const result = await h.adapter.listConversations();
       assert.deepEqual(result.conversations, []);
       assert.equal(result.admissionFailures, 1);
+      assert.equal(result.admissionStop?.reason, error instanceof OutOfCallTime ? 'call_deadline' : 'rate_limited');
     } else await assert.rejects(h.adapter.listConversations(), e => e instanceof Error && e.cause === error && e.message.startsWith('No conversations were returned: '));
     assert.deepEqual(h.calls.map(c => c.method), ['auth', 'history']);
   });
@@ -1092,7 +1093,8 @@ test('public registration reports failed pins across a scope restart and refresh
   assert.equal(f.calls.filter(c => c.method === 'history' && c.args.channel === 'CSTALE').length, 5);
   assert.match(logs.mock.calls.map(c => c.arguments.join(' ')).join('\n'), /Conversation registration incomplete: 1 candidate\(s\) skipped after failed admission/);
   const failed = await host.host.sendRequest('tools/call', { name: 'list_channels', arguments: {} }) as any;
-  assert.equal(failed.isError, true, 'foreground proof failure remains explicit, not an apparently complete listing');
+  assert.notEqual(failed.isError, true);
+  assert.match(failed.content.map((c: any) => c.text).join('\n'), /deadline left no room/, 'foreground proof failure is marked incomplete, not an apparently complete listing');
   f.fail();
   const result = await host.host.sendRequest('tools/call', { name: 'refresh_channels', arguments: {} }) as any;
   assert.notEqual(result.isError, true);
@@ -1411,4 +1413,326 @@ test('a metadata grant learned while a pin waits drops synthetic rows from the d
   assert.deepEqual(JSON.parse(response.content[0].text), []);
   assert.match(response.content.map((c: any) => c.text).join('\n'), /25-second deadline left no room/);
   assert.equal(h.calls.some(c => c.method === 'list'), false, 'no late metadata request');
+});
+
+test('a foreground pin proof rate limit reports rate_limited with its Retry-After', async t => {
+  const { method } = await import('@animalabs/mcpl-core');
+  const { FULL_GRANT, until } = await import('./harness.js');
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: ['channels:history', 'chat:write'], writeChannels: ['CSTALE', PIN], fallback: ['CSTALE', PIN] });
+  h.fail(Object.assign(rateLimit(), { retryAfter: 30 }), 'CSTALE');
+  const listing = await h.adapter.listConversations();
+  assert.deepEqual(listing.conversations, []);
+  assert.deepEqual(listing.admissionStop, { reason: 'rate_limited', retryAfterSeconds: 30 });
+  // refresh_channels names the rate limit, not a generic admission failure.
+  // Registration skips CSTALE after its retries, so refresh proves it again.
+  const server = new SlackMcplServer(h.adapter), host = connectHost(server);
+  t.after(() => host.close());
+  await initialize(host, true);
+  await host.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => (server as any).registering === undefined, 'registration');
+  const response = await host.host.sendRequest('tools/call', { name: 'refresh_channels', arguments: {} }) as any;
+  const refreshed = JSON.parse(response.content[0].text);
+  assert.equal(refreshed.stopReason, 'rate_limited', JSON.stringify(refreshed));
+});
+
+test('a metadata grant learned before a rate-limited pin drops earlier synthetic rows', async () => {
+  const h = fixture({ scopes: ['channels:history', 'chat:write', 'users:read'], writeChannels: ['C1', 'C2'], fallback: ['C1', 'C2'] });
+  h.web.conversations.history = async (args: any) => {
+    h.calls.push({ method: 'history', args });
+    // A concurrent request reports channels:read while C2 is proven: C2 is rerouted to metadata.
+    if (args.channel === 'C2') await h.reportScopes(['channels:history', 'chat:write', 'users:read', 'channels:read']);
+    return { ok: true, messages: [] };
+  };
+  h.web.conversations.info = async (args: any) => { h.calls.push({ method: 'info', args }); throw Object.assign(rateLimit(), { retryAfter: 30 }); };
+  const listing = await h.adapter.listConversations();
+  assert.equal(h.calls.filter(c => c.method === 'info').length, 1, 'C2 used metadata admission');
+  assert.deepEqual(listing.conversations, [], 'C1 was only a history-proof row');
+  assert.equal(listing.admissionStop?.reason, 'rate_limited');
+});
+
+test('a foreground pin proof out of call time keeps proven pins with a deadline stop', async () => {
+  const h = fixture({ scopes: ['channels:history', 'chat:write'], writeChannels: ['C1', 'C2'], fallback: ['C1', 'C2'] });
+  h.fail(new OutOfCallTime('conversations.history', 25), 'C2');
+  const listing = await h.adapter.listConversations();
+  assert.deepEqual(listing.conversations.map(c => c.id), ['C1']);
+  assert.deepEqual(listing.admissionStop, { reason: 'call_deadline' });
+  assert.equal(listing.admissionFailures, 1);
+});
+
+test('without fallback pins, the no-readable-type scope refresh keeps the registration budget', async () => {
+  const h = fixture({ scopes: ['chat:write'], fallback: [] });
+  let auth = 0;
+  h.web.auth.test = async () => {
+    if (++auth <= 5) throw Object.assign(new Error('offline'), { code: ErrorCode.RequestError });
+    return { ok: true, response_metadata: { scopes: ['chat:write'] } } as any;
+  };
+  const tries: Array<number | undefined> = [];
+  // As SlackMcplServer.waitToAskAgain: give up at wait.attempts, or ten tries.
+  const listing = await h.adapter.listConversations(false, async (wait, inARow) => {
+    tries.push(wait.attempts);
+    if (inARow >= (wait.attempts ?? 10)) throw new Error('gave up');
+  });
+  assert.equal(auth, 6);
+  assert.deepEqual(tries, [undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(listing.conversations, []);
+});
+
+for (const read of ['history', 'thread'] as const) test(`fetch_${read} rechecks the private-pin latch before returning content`, async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture(); t.after(() => h.adapter.stop());
+  const entered = gate<void>(), page = gate<void>();
+  const data = { ok: true, messages: [{ type: 'message', ts: '1.0', user: OWNER, text: 'private content' }], has_more: false };
+  h.web.conversations.history = async (args: any) => {
+    h.calls.push({ method: 'history', args });
+    if (read === 'thread' || args.limit === 1 && !('inclusive' in args)) return { ok: true, messages: [] };
+    entered.resolve(); await page.promise; return data;
+  };
+  h.web.conversations.replies = async () => { entered.resolve(); await page.promise; return data; };
+  const pending = read === 'history' ? h.adapter.readHistory(PIN, {}) : h.adapter.readThread(PIN, '1.0', {});
+  await entered.promise;
+  await h.emit('group', '', 'message_deleted');
+  page.resolve();
+  await assert.rejects(pending, /Private fallback pin/);
+});
+
+// One fresh grant report that withdraws channels:history and adds channels:read.
+// The new metadata route does not replace the history grant the proof relied on.
+const swapGrants = (from: string[]) => [...from.filter(s => s !== 'channels:history'), 'channels:read'];
+
+for (const read of ['history', 'thread'] as const) test(`fetch_${read} rechecks the history grant even when channels:read arrives with its withdrawal`, async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture(); t.after(() => h.adapter.stop());
+  const entered = gate<void>(), page = gate<void>();
+  const data = { ok: true, messages: [{ type: 'message', ts: '1.0', user: OWNER, text: 'content' }], has_more: false };
+  h.web.conversations.history = async (args: any) => {
+    h.calls.push({ method: 'history', args });
+    if (read === 'thread' || args.limit === 1 && !('inclusive' in args)) return { ok: true, messages: [] };
+    entered.resolve(); await page.promise; return data;
+  };
+  h.web.conversations.replies = async () => { entered.resolve(); await page.promise; return data; };
+  const pending = read === 'history' ? h.adapter.readHistory(PIN, {}) : h.adapter.readThread(PIN, '1.0', {});
+  await entered.promise;
+  await h.reportScopes(swapGrants(scopes));
+  page.resolve();
+  await assert.rejects(pending, /channels:history/);
+});
+
+for (const operation of ['download', 'delete'] as const) test(`a history-grant withdrawal with a channels:read grant during file metadata prevents ${operation}`, async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: fileScopes }); t.after(() => h.adapter.stop());
+  (h.adapter as any).policyUploads.set('F1', PIN);
+  const entered = gate<void>(), metadata = gate<any>();
+  h.web.files.info = async () => { entered.resolve(); return metadata.promise; };
+  const result = operation === 'download' ? h.adapter.resolveFileDownload(PIN, 'F1') : h.adapter.deleteFile(PIN, 'F1');
+  await entered.promise;
+  await h.reportScopes(swapGrants(fileScopes));
+  metadata.resolve({ file: associated });
+  await assert.rejects(result, /channels:history/);
+  assert.equal(h.calls.some(c => c.method === 'fileDelete'), false);
+});
+
+test('a history-grant withdrawal with a channels:read grant during the upload ticket wait prevents byte transfer', async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: fileScopes }); t.after(() => h.adapter.stop());
+  const entered = gate<void>(), ticket = gate<any>();
+  h.web.files.getUploadURLExternal = async () => { entered.resolve(); return ticket.promise; };
+  let bytes = 0; t.mock.method(globalThis, 'fetch', async () => { bytes++; return new Response('OK'); });
+  const result = h.adapter.uploadFile(PIN, { filename: 'x', data: Buffer.from('x') });
+  await entered.promise;
+  await h.reportScopes(swapGrants(fileScopes));
+  ticket.resolve({ file_id: 'F1', upload_url: 'https://files.slack.com/upload' });
+  const error = await result.then(() => undefined, (err: unknown) => err);
+  assert.equal(bytes, 0, 'no byte transfer');
+  assert.match(String(error), /channels:history/);
+});
+
+test('a history-grant withdrawal with a channels:read grant after the final writable proof prevents upload sharing', async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: fileScopes }); t.after(() => h.adapter.stop());
+  h.web.files.getUploadURLExternal = async () => ({ file_id: 'F1', upload_url: 'https://files.slack.com/upload' });
+  t.mock.method(globalThis, 'fetch', async () => new Response('OK'));
+  const adapter = h.adapter as any, original = adapter.requireWritableConversation.bind(adapter);
+  let checks = 0;
+  t.mock.method(adapter, 'requireWritableConversation', async (...args: any[]) => {
+    const admission = await original(...args);
+    if (++checks === 2) await h.reportScopes(swapGrants(fileScopes));
+    return admission;
+  });
+  await assert.rejects(h.adapter.uploadFile(PIN, { filename: 'x', data: Buffer.from('x') }), /channels:history/);
+  assert.equal(checks, 2);
+  assert.equal(h.calls.some(c => c.method === 'uploadComplete'), false);
+});
+
+test('a prepared history event is vetoed by a history-grant withdrawal that comes with channels:read', async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture(); t.after(() => h.adapter.stop());
+  const entered = gate<void>(), user = gate<any>();
+  h.web.users.info = async () => { entered.resolve(); return user.promise; };
+  let delivered = 0; h.adapter.onMessage(() => { delivered++; });
+  const incoming = h.emit();
+  await entered.promise;
+  await h.reportScopes(swapGrants(scopes));
+  user.resolve({ user: { name: 'owner' } });
+  await incoming;
+  assert.equal(delivered, 0);
+});
+
+test('public final delivery is dropped when channels:history is withdrawn with a channels:read grant after a history proof', async t => {
+  const { method } = await import('@animalabs/mcpl-core');
+  const { FULL_GRANT, until } = await import('./harness.js');
+  const logs = t.mock.method(console, 'error', () => {});
+  const f = fixture();
+  const server = new SlackMcplServer(f.adapter), host = connectHost(server);
+  t.after(() => host.close()); t.after(() => f.adapter.stop());
+  await initialize(host, true);
+  await host.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => (server as any).registering === undefined, 'initial registration');
+  host.hostSaw.length = 0;
+  t.mock.method(f.adapter, 'clearAck', async () => {});
+  const meta = f.adapter.getConversationMeta.bind(f.adapter);
+  t.mock.method(f.adapter, 'getConversationMeta', async (id: string, forDelivery = false) => {
+    const result = await meta(id, forDelivery);
+    if (forDelivery) await f.reportScopes(swapGrants(scopes));
+    return result;
+  });
+  await f.emit();
+  const delivered = host.hostSaw.filter(r => [method.PUSH_EVENT, method.CHANNELS_INCOMING].includes(r.method as any));
+  assert.equal(delivered.length, 0);
+  assert.match(logs.mock.calls.map(c => c.arguments.join(' ')).join('\n'), /Dropped message 1\.0 in CPINNED: delivery admission failed/);
+});
+
+test('without fallback pins and with unknown scopes, a listing asks auth.test once, as main does', async () => {
+  let auth = 0;
+  const web = { auth: { test: async () => { if (++auth === 2) throw new Error('second auth.test'); return { ok: true }; } } };
+  const adapter = new SlackAdapter(web as any, { on() {}, async start() {}, async disconnect() {} } as any, 'UBOT', 'workspace', undefined, undefined, false, undefined, undefined,
+    new SlackAccessPolicy({ writeChannels: [PIN], readJoinedChannels: true, dmUsers: [] }));
+  await assert.rejects(adapter.listConversations(), SlackScopeEvidenceError);
+  assert.equal(auth, 1);
+});
+
+test('a pin failure stays counted when channels:read is withdrawn on a later page and its metadata row is discarded', async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ dmUsers: [OWNER] }); t.after(() => h.adapter.stop());
+  h.fail(new OutOfCallTime('conversations.history', 30), PIN);
+  const row = { id: PIN, is_im: false, is_mpim: false, is_private: false, is_member: true };
+  h.info(row);
+  let lists = 0;
+  // 1: grants channels:read (restart); 2: admits the pin by metadata, with a cursor;
+  // 3: withdraws channels:read (restart discards the row); 4: ends the restarted scan.
+  h.web.conversations.list = async () => {
+    lists++;
+    return { channels: lists === 2 ? [row] : [], response_metadata: {
+      scopes: lists <= 2 ? [...scopes, 'channels:read'] : scopes, ...(lists === 2 ? { next_cursor: 'page3' } : {}) } };
+  };
+  const listing = await h.adapter.listConversations(false, async () => {});
+  assert.equal(lists, 4);
+  assert.equal(h.calls.filter(c => c.method === 'info').length, 1, 'metadata admitted the pin once');
+  assert.deepEqual(listing.conversations, []);
+  assert.equal(listing.admissionFailures, 1, 'the unresolved proof failure is still reported');
+});
+
+test('without fallback pins, a scope change during a background wait restarts after the next page, as main does', async () => {
+  const base = ['chat:write', 'im:read', 'im:history', 'users:read'];
+  const h = fixture({ scopes: base, fallback: [], dmUsers: [OWNER] });
+  const types: string[] = [];
+  h.web.conversations.list = async (args: any) => {
+    types.push(args.types);
+    if (types.length === 1) throw Object.assign(new Error('offline'), { code: ErrorCode.RequestError });
+    return { channels: [] } as any;
+  };
+  const listing = await h.adapter.listConversations(false, async () => { await h.reportScopes([...base, 'groups:read']); });
+  // main ce53d89 asks once more with the old types, then restarts with the new ones.
+  assert.deepEqual(types, ['im', 'im', 'private_channel,im']);
+  assert.deepEqual(listing.leftOut, ['public_channel']);
+});
+
+// ── Fallback unset: main ce53d89's behaviour and texts ──
+
+const MAIN_REFRESH_DESCRIPTION = 'Re-scan conversations this bot can currently access and register newly discovered eligible ones. Access restrictions can leave conversations out. Already registered IDs are skipped without rechecking access. Each new candidate needs a serial fresh metadata request, released through the inbound admission pacer (at least 1.2 seconds apart, shared with inbound events). If a rate limit or the 25-second call deadline stops a conversations.list page or candidate check, the scan returns the rows admitted so far with an explicit incomplete notice. With fast responses and no other traffic about 13 candidates fit one call, and a new call starts over. Background registration also shares inbound pacing, has no call deadline, and announces only after its scan finishes.';
+const MAIN_LIST_DESCRIPTION = 'List only freshly admitted policy conversations. includeNonMember has no effect in policy mode: unjoined public channels are never listed. Each eligible candidate needs a serial fresh metadata request, released through the inbound admission pacer (at least 1.2 seconds apart, shared with inbound events). If a rate limit or the 25-second call deadline stops a conversations.list page or candidate check, the scan returns the rows admitted so far with an explicit incomplete notice. With fast responses and no other traffic about 13 candidates fit one call, and a new call starts over.';
+
+for (const fallback of [[], [PIN]]) test(`policy listing tool descriptions name history proofs only with fallback pins: ${JSON.stringify(fallback)}`, async t => {
+  t.mock.method(console, 'error', () => {});
+  const f = fixture({ scopes: [...scopes, 'channels:read'], fallback });
+  const server = new SlackMcplServer(f.adapter), host = connectHost(server);
+  t.after(() => host.close()); t.after(() => f.adapter.stop());
+  await initialize(host, true);
+  const { tools } = await host.host.sendRequest('tools/list', {}) as { tools: Array<{ name: string; description: string }> };
+  const description = (name: string) => tools.find(tool => tool.name === name)!.description;
+  if (fallback.length) {
+    assert.match(description('list_channels'), /a history proof for an eligible attested fallback pin/);
+    assert.match(description('refresh_channels'), /a history proof for an eligible attested fallback pin/);
+  } else {
+    assert.equal(description('list_channels'), MAIN_LIST_DESCRIPTION);
+    assert.equal(description('refresh_channels'), MAIN_REFRESH_DESCRIPTION);
+  }
+});
+
+test('without fallback pins, refresh_channels reports no stored registration status for failed admissions, as main does', async t => {
+  const { method } = await import('@animalabs/mcpl-core');
+  const { FULL_GRANT, until } = await import('./harness.js');
+  t.mock.method(console, 'error', () => {});
+  const f = fixture({ scopes: [...scopes, 'channels:read'], fallback: [] }); t.after(() => f.adapter.stop());
+  f.list([{ id: PIN, is_im: false, is_mpim: false, is_private: false, is_member: true }]);
+  f.web.conversations.info = async () => { throw new OutOfCallTime('conversations.info', 30); };
+  const server = new SlackMcplServer(f.adapter), host = connectHost(server); t.after(() => host.close());
+  await initialize(host, true);
+  await host.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => (server as any).registering === undefined, 'registration');
+  assert.equal((server as any).registrationIncomplete, undefined);
+  const response = await host.host.sendRequest('tools/call', { name: 'refresh_channels', arguments: {} }) as any;
+  assert.notEqual(response.isError, true, JSON.stringify(response));
+  const result = JSON.parse(response.content[0].text);
+  assert.equal(result.stopReason, 'call_deadline');
+  assert.equal(Object.hasOwn(result, 'registration'), false, 'main stores only page truncation');
+});
+
+test('a history-proven upload is not shared after channels:history is withdrawn with a channels:read grant during the byte transfer', async t => {
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: fileScopes }); t.after(() => h.adapter.stop());
+  // Fresh metadata for the sharing admission is valid: only the original
+  // history proof's grant is gone.
+  h.info({ id: PIN, is_im: false, is_mpim: false, is_private: false, is_member: true });
+  h.web.files.getUploadURLExternal = async () => ({ file_id: 'F1', upload_url: 'https://files.slack.com/upload' });
+  t.mock.method(globalThis, 'fetch', async () => { await h.reportScopes(swapGrants(fileScopes)); return new Response('OK'); });
+  await assert.rejects(h.adapter.uploadFile(PIN, { filename: 'x', data: Buffer.from('x') }), /channels:history/);
+  assert.equal(h.calls.filter(c => c.method === 'info').length, 1, 'the sharing admission used fresh metadata');
+  assert.equal(h.calls.some(c => c.method === 'uploadComplete'), false);
+});
+
+for (const finalAdmission of ['metadata', 'transient'] as const) test(`a history-proven event is not delivered after channels:history is withdrawn with a channels:read grant before final admission: ${finalAdmission}`, async t => {
+  const { method } = await import('@animalabs/mcpl-core');
+  const { FULL_GRANT, until } = await import('./harness.js');
+  const logs = t.mock.method(console, 'error', () => {});
+  const f = fixture();
+  const server = new SlackMcplServer(f.adapter), host = connectHost(server);
+  t.after(() => host.close()); t.after(() => f.adapter.stop());
+  await initialize(host, true);
+  await host.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => (server as any).registering === undefined, 'initial registration');
+  host.hostSaw.length = 0;
+  t.mock.method(f.adapter, 'clearAck', async () => {});
+  const meta = f.adapter.getConversationMeta.bind(f.adapter);
+  let finalInfo = 0;
+  t.mock.method(f.adapter, 'getConversationMeta', async (id: string, forDelivery = false) => {
+    if (forDelivery) {
+      // The event was admitted by a history proof; the swap lands before final admission.
+      await f.reportScopes(swapGrants(scopes));
+      f.web.conversations.info = async (args: any) => {
+        f.calls.push({ method: 'info', args }); finalInfo++;
+        if (finalAdmission === 'transient') throw Object.assign(rateLimit(), { retryAfter: 60 });
+        return { channel: { id: PIN, is_im: false, is_mpim: false, is_private: false, is_member: true } } as any;
+      };
+    }
+    return meta(id, forDelivery);
+  });
+  if (finalAdmission === 'transient') t.mock.timers.enable({ apis: ['setTimeout'] });
+  const incoming = f.emit();
+  if (finalAdmission === 'transient') for (let i = 0; i < 20 && !(f.calls.some(c => c.method === 'scopeRefresh') && finalInfo); i++) { await new Promise(r => setImmediate(r)); t.mock.timers.tick(5000); }
+  await incoming;
+  assert.ok(finalInfo >= 1, 'final admission used fresh metadata');
+  const delivered = host.hostSaw.filter(r => [method.PUSH_EVENT, method.CHANNELS_INCOMING].includes(r.method as any));
+  assert.equal(delivered.length, 0);
+  assert.match(logs.mock.calls.map(c => c.arguments.join(' ')).join('\n'), /Dropped message 1\.0 in CPINNED: delivery admission failed[^\n]*channels:history/);
 });

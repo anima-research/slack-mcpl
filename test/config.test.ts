@@ -79,3 +79,11 @@ test('startup fallback diagnostics name the safe field without echoing its value
     });
   }
 });
+
+test('a policy that is not an object keeps main\'s refusal wording', () => {
+  for (const value of [42, [], 'policy']) {
+    assert.deepEqual(startupPolicy(value), {
+      refusal: 'SLACK_ACCESS_POLICY is invalid: expected a JSON object with readJoinedChannels, writeChannels and dmUsers (and optional groupDms); value omitted',
+    });
+  }
+});
