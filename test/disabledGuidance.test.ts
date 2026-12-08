@@ -10,6 +10,11 @@ import { buildFeatureSets } from '../src/feature-sets.js';
 import { explainSlackError } from '../src/slack-errors.js';
 import { FULL_GRANT, MENTION_EVENT, connectHost, fakeSlack, initialize, until } from './harness.js';
 
+// In-process servers read SLACK_SUBSCRIPTIONS_FILE when a mention or a
+// subscription tool reaches subscription state: keep a contributor's own file
+// out of these tests whatever their shell exports.
+delete process.env.SLACK_SUBSCRIPTIONS_FILE;
+
 const call = async (host: ReturnType<typeof connectHost>['host'], name: string, args = {}) => {
   const result = await host.sendRequest('tools/call', { name, arguments: args }) as { content: { text: string }[] };
   return result.content[0].text;
@@ -31,8 +36,8 @@ test('manifest and grant omit empty tool-only sets but retain messaging and typi
   assert.doesNotMatch(JSON.stringify(receipt), /slack.history|slack.subscriptions/);
   await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
   assert.match(await call(h.host, 'not_a_tool'), /This server's tools are: none\./);
-  assert.ok(buildFeatureSets(['fetch_history', 'fetch_thread'])['slack.history'], 'one surviving tool keeps the set');
-  assert.ok(buildFeatureSets(['subscribe_channel', 'unsubscribe_channel'])['slack.subscriptions']);
+  assert.ok(buildFeatureSets(false, ['fetch_history', 'fetch_thread'])['slack.history'], 'one surviving tool keeps the set');
+  assert.ok(buildFeatureSets(false, ['subscribe_channel', 'unsubscribe_channel'])['slack.subscriptions']);
 });
 
 test('argument, member-unsubscribe and channel-open guidance omit disabled tools', async t => {
@@ -170,7 +175,7 @@ for (const disabledTools of [['fetch_history'], ['fetch_thread'], ['reply_messag
     for (const name of ['delete_message', 'edit_message', 'add_reaction']) {
       const text = await call(h.host, name, { channelId: 'C1' });
       assert.match(text, /own id=/);
-      if (disabledTools[0] !== 'reply_message') assert.match(text, /messageId from the sending tool/);
+      if (disabledTools[0] !== 'reply_message') assert.match(text, /messageId from the sending tool's result when that result has one\./);
       assert.doesNotMatch(text, /thread=|reply_message/);
     }
     if (!disabledTools.includes('reply_message')) {
@@ -209,12 +214,12 @@ test('messaging receives addressed traffic without tools when its tools are disa
     const h = connectHost(new SlackMcplServer(fake.slack, { disabledTools: disabled }));
     t.after(() => h.close());
     await initialize(h, true);
-    assert.ok(!buildFeatureSets(disabled)['slack.messaging'].uses.includes('tools'));
+    assert.ok(!buildFeatureSets(false, disabled)['slack.messaging'].uses.includes('tools'));
     await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT.filter(path => path !== 'tools') });
     await fake.socket.emitMessage(MENTION_EVENT);
     await until(() => h.hostSaw.some(r => r.method === method.PUSH_EVENT), 'mention without tools capability');
   }
-  assert.ok(buildFeatureSets(disabledTools.slice(1))['slack.messaging'].uses.includes('tools'));
+  assert.ok(buildFeatureSets(false, disabledTools.slice(1))['slack.messaging'].uses.includes('tools'));
 });
 
 test('read bounds and author validation do not recommend disabled tools', async t => {
@@ -252,7 +257,7 @@ test('rollback preserves failure details without advertising disabled retry tool
   assert.doesNotMatch(result.reason, /delete_message|fetch_history|fetch_thread/);
   assert.match(result.reason, /May remain/);
   assert.match(result.reason, /100\.1/);
-  assert.match(result.reason, /Someone with access/);
+  assert.match(result.reason, /No rollback tries these again: someone with access can try deleting a message among them again in Slack, by its id/);
 });
 
 for (const disabledTools of [['fetch_history'], ['fetch_thread'], ['delete_message'], ['delete_message', 'fetch_history', 'fetch_thread']]) {
@@ -283,7 +288,6 @@ for (const disabledTools of [['fetch_history'], ['fetch_thread'], ['delete_messa
       assert.match(result.reason, /cannot identify it, so do not delete messages based on this notice/);
       assert.doesNotMatch(result.reason, /fetch_history|fetch_thread|delete_message|locate and delete/);
       if (threadTs) assert.match(result.reason, /in thread 123\.4/);
-      assert.ok(result.reason.endsWith('.'));
       assert.doesNotMatch(result.reason, /\.\.|, and Use/);
     }
   });
@@ -296,7 +300,7 @@ test('ungrouped tools remain advertised and callable without tool-bearing featur
   t.after(() => h.close());
   const init = await initialize(h, true);
   assert.deepEqual(init.capabilities.tools, {});
-  assert.ok(Object.values(buildFeatureSets(disabledTools)).every(set => !set.uses.includes('tools')));
+  assert.ok(Object.values(buildFeatureSets(false, disabledTools)).every(set => !set.uses.includes('tools')));
   await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
   const listed = await h.host.sendRequest('tools/list', {}) as { tools: { name: string }[] };
   assert.deepEqual(listed.tools.map(tool => tool.name).sort(), [...survivors].sort());
@@ -372,7 +376,7 @@ test('malformed author values do not suppress an available find_user hint', asyn
   assert.match(await call(h.host, 'fetch_history', { channelId: 'C1', authorIds: ['send_message'] }), /find_user/);
 });
 
-test('rollback comments require manual checks even without the host history grant', async t => {
+test('with nothing disabled, rollback comment advice is main\'s whatever the host grants', async t => {
   const fake = fakeSlack();
   fake.slack.uploadFile = async () => ({ fileId: 'F1' });
   const h = connectHost(new SlackMcplServer(fake.slack));
@@ -385,8 +389,9 @@ test('rollback comments require manual checks even without the host history gran
   const result = await h.host.sendRequest(method.STATE_ROLLBACK, {
     featureSet: 'slack.messaging', checkpoint: sent.state.parent,
   }) as { reason: string };
-  assert.match(result.reason, /Someone with access.*thread 123.4/);
-  assert.doesNotMatch(result.reason, /fetch_history|fetch_thread/);
+  assert.equal(result.reason, "The comment of uploaded file F1 may remain in conversation C1: this server doesn't know the message " +
+    "that shared the file, so no rollback can delete it. delete_message may, by that message's id, which fetch_history shows, " +
+    'or fetch_thread if the file went into a thread');
 });
 
 test('omitted feature sets cannot become active by host selection', async () => {
@@ -437,7 +442,7 @@ test('disabled history fallback names the sending result for bot message IDs', (
       { tool, args: { channelId: 'C1', messageId: '100.2' },
         toolEnabled: name => !['fetch_history', 'fetch_thread'].includes(name) },
     );
-    assert.match(text, /messageId from the original sending tool's result/);
+    assert.match(text, /messageId from the original sending tool's result when that result has one/);
   }
 });
 

@@ -5,6 +5,11 @@ import { SlackMcplServer, backscrollLine, backscrollBlock } from '../src/server.
 import { FULL_GRANT, connectHost, initialize, until } from './harness.js';
 import { accessTest as test, accessFixture, accessScopes, joined } from './adapterAccessFixture.js';
 
+// In-process servers read SLACK_SUBSCRIPTIONS_FILE when a mention or a
+// subscription tool reaches subscription state: keep a contributor's own file
+// out of these tests whatever their shell exports.
+delete process.env.SLACK_SUBSCRIPTIONS_FILE;
+
 const files = [
   { mode: 'hosted', id: 'F1', name: 'note.txt', mimetype: 'text/plain', url_private: 'https://files.slack.com/do-not-use' },
   { mode: 'hosted', id: 'FSTUB', file_access: 'check_file_info' },

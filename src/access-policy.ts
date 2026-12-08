@@ -148,6 +148,9 @@ export async function withAccessContext<T>(notDone: string, run: () => Promise<T
  * only on users:read and searches the whole workspace directory, not just
  * admitted DM peers or conversation members. */
 export class SlackAccessPolicy {
+  /** Diagnostic guidance only, set by the adapter: never an authorization input. */
+  toolEnabled: (name: string) => boolean = () => true;
+
   private readonly writeChannels: ReadonlySet<string>;
   private readonly dmUsers: ReadonlySet<string>;
   private readonly groupDms: ReadonlySet<string>;
@@ -204,14 +207,14 @@ export class SlackAccessPolicy {
 
   requireScope(scopes: readonly string[] | undefined, needed: string): void {
     scopes = Array.isArray(scopes) ? Array.from(scopes) : scopes;
-    if (!Array.isArray(scopes) || !scopes.every(scope => typeof scope === 'string')) throw new SlackScopeEvidenceError(`Slack scope metadata is unavailable or malformed; requires granted scope evidence for ${rejectedValue(needed)}; ask whoever runs this host to refresh Slack-reported permission evidence with list_channels or restart`);
+    if (!Array.isArray(scopes) || !scopes.every(scope => typeof scope === 'string')) throw new SlackScopeEvidenceError(`Slack scope metadata is unavailable or malformed; requires granted scope evidence for ${rejectedValue(needed)}; ask whoever runs this host to refresh Slack-reported permission evidence${this.toolEnabled('list_channels') ? ' with list_channels' : ''} or restart`);
     if (!scopes.includes(needed)) throw new SlackAccessGrantDenied(`Slack access requires granted scope ${rejectedValue(needed)}`);
   }
 
   mayDmUser(userId: string): boolean { return this.dmUsers.has(userId); }
 
   requireDmUser(userId: string): void {
-    if (!USER_ID.test(userId)) throw new SlackAccessInputError(`Invalid Slack user ID ${rejectedValue(userId)}; use find_user to choose a user`);
+    if (!USER_ID.test(userId)) throw new SlackAccessInputError(`Invalid Slack user ID ${rejectedValue(userId)}; ${this.toolEnabled('find_user') ? 'use find_user to choose a user' : 'ask someone with Slack access for the user ID'}`);
     if (!this.mayDmUser(userId)) throw new SlackAccessDenied(`Direct messages with ${rejectedValue(userId)} are not allowed by the Slack access policy for allowed DM peers`);
   }
 

@@ -48,7 +48,7 @@ async function main(): Promise<void> {
     console.error(startup.refusal);
     process.exit(1);
   }
-  const { useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, disabledTools, ackReaction,
+  const { useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, disabledTools = [], ackReaction,
     accessPolicy, pagination } =
     startup.settings;
 

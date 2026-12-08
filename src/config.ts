@@ -21,7 +21,8 @@ export interface StartupSettings {
   appToken: string;
   dmUsers: string[] | undefined;
   sendChannels: string[] | undefined;
-  disabledTools: string[];
+  /** Present only when SLACK_DISABLED_TOOLS is set, which then names at least one tool. */
+  disabledTools?: string[];
   disableDms: boolean;
   subscribeMemberChannels: boolean;
   ackReaction: string | undefined;
@@ -86,7 +87,7 @@ export function startupSettings(
   }
   const ackReaction = env.SLACK_ACK_REACTION?.replace(/:/g, '').trim() || undefined;
   return {
-    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disabledTools, disableDms, subscribeMemberChannels, ackReaction,
+    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, ...(env.SLACK_DISABLED_TOOLS !== undefined ? { disabledTools } : {}), disableDms, subscribeMemberChannels, ackReaction,
       ...(accessPolicy ? { accessPolicy } : {}) },
   };
 }

@@ -27,7 +27,7 @@ const tokens = { SLACK_BOT_TOKEN: 'xoxb-test', SLACK_APP_TOKEN: 'xapp-test' };
 
 test('disabled tools parse exact comma-separated names, with empty entries ignored', () => {
   for (const [raw, expected] of [
-    [undefined, []],
+    [undefined, undefined],
     [' send_message, ,fetch_history,send_message ', ['send_message', 'fetch_history']],
     [toolDefinitions.map(t => t.name).join(','), toolDefinitions.map(t => t.name)],
   ] as const) {

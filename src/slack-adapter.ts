@@ -435,7 +435,8 @@ function readStop(err: unknown): ReadStop | undefined {
  *  ends the listing with that error, unless it's GaveUp on a DM's name. */
 export type SlackWaitOut = (wait: SlackWait, inARow: number) => Promise<void>;
 
-const SCOPES_UNAVAILABLE = 'Slack scope metadata is unavailable; list_channels can refresh it, otherwise ask whoever runs this host to refresh reported permissions or restart before retrying';
+const scopesUnavailable = (enabled: (name: string) => boolean) =>
+  `Slack scope metadata is unavailable; ${enabled('list_channels') ? 'list_channels can refresh it, otherwise ' : ''}ask whoever runs this host to refresh reported permissions or restart before retrying`;
 
 /** A failure composed here from constant text and Slack IDs only, so a
  *  content-free policy log may repeat its message. */
@@ -1134,6 +1135,7 @@ export class SlackAdapter {
     private readonly accessPolicy?: SlackAccessPolicy,
     pagination?: Partial<PaginationLimits>,
   ) {
+    if (accessPolicy) accessPolicy.toolEnabled = name => this.toolEnabled(name);
     this.web = isolateClientErrors(web, () => this.hasAccessPolicy, (method, args, answer, error, issued) => {
       const payload = error ? (answer as { data?: unknown } | null)?.data : answer;
       const scopes = reportedScopes((payload as { response_metadata?: unknown } | null)?.response_metadata, true);
@@ -1513,7 +1515,7 @@ export class SlackAdapter {
           this.takeScopes(reportedScopes((await this.web.auth.test()).response_metadata));
           limited = 0;
           types = this.readableTypes();
-          if (this.accessPolicy && !Array.isArray(this.scopes)) throw new SlackScopeEvidenceError(SCOPES_UNAVAILABLE);
+          if (this.accessPolicy && !Array.isArray(this.scopes)) throw new SlackScopeEvidenceError(scopesUnavailable(this.toolEnabled));
           if (types.length === 0) throw noneReadable();
           continue;
         }
@@ -1706,10 +1708,10 @@ export class SlackAdapter {
   /** Only fresh exact metadata authorizes access; cached labels/kinds never do. */
   private async readAccessConversation(channelId: string): Promise<SlackApiConversation> {
     if (!this.accessPolicy) throw new Error('Slack access policy is not configured');
-    if (!/^[CGD][A-Z0-9]+$/.test(channelId)) throw new SlackAccessInputError(`Invalid Slack conversation ID ${JSON.stringify(channelId)}; use list_channels to choose a conversation`);
+    if (!/^[CGD][A-Z0-9]+$/.test(channelId)) throw new SlackAccessInputError(`Invalid Slack conversation ID ${JSON.stringify(channelId)}; ${this.hint('use list_channels to choose a conversation', 'copy channelId from an incoming channel message')}`);
     if (channelId.startsWith('D') && this.dmsDisabled) throw new SlackAccessDenied('Direct messages are not admitted on this host');
     if (!this.accessPolicy.mayRead(channelId)) throw new SlackAccessDenied(`Conversation ${channelId} is excluded by the Slack access policy`);
-    if (!Array.isArray(this.scopes)) throw new SlackScopeEvidenceError(SCOPES_UNAVAILABLE);
+    if (!Array.isArray(this.scopes)) throw new SlackScopeEvidenceError(scopesUnavailable(this.toolEnabled));
 
     const result = await this.web.conversations.info({ channel: channelId });
     let issued = responseIssued.get(result)!;
@@ -1808,8 +1810,8 @@ export class SlackAdapter {
   private async requireWritableConversation(channelId: string, scope: string, notDone: string): Promise<SlackApiConversation | undefined> {
     if (!this.accessPolicy) { this.assertWritable(channelId, notDone); return; }
     return withAccessContext(notDone, async () => {
-      if (!/^[CGD][A-Z0-9]+$/.test(channelId)) throw new SlackAccessInputError(`Invalid Slack conversation ID ${JSON.stringify(channelId)}; use list_channels to choose a conversation`);
-      if (!this.accessPolicy!.mayWrite(channelId)) throw new SlackAccessDenied(`Writing to ${channelId} is not allowed by the Slack access policy; use list_channels to find writable alternatives`);
+      if (!/^[CGD][A-Z0-9]+$/.test(channelId)) throw new SlackAccessInputError(`Invalid Slack conversation ID ${JSON.stringify(channelId)}; ${this.hint('use list_channels to choose a conversation', 'copy channelId from an incoming channel message')}`);
+      if (!this.accessPolicy!.mayWrite(channelId)) throw new SlackAccessDenied(`Writing to ${channelId} is not allowed by the Slack access policy${this.hint('; use list_channels to find writable alternatives')}`);
       this.assertWritable(channelId, notDone);
       const conversation = await this.readAccessConversation(channelId);
       this.accessPolicy!.requireWritable(channelId, conversation, this.scopes, scope);
@@ -1886,7 +1888,7 @@ export class SlackAdapter {
   /** `notDone` opens the refusal: what the call would have done, as not done. */
   private assertWritable(channelId: string, notDone: string): void {
     if (!this.canWrite(channelId)) {
-      if (this.accessPolicy) throw new SlackAccessDenied(`${notDone}: writing to ${channelId} is not allowed on this host. Use list_channels to find writable alternatives. Retrying unchanged will not help; ask whoever runs this host to check write access.`);
+      if (this.accessPolicy) throw new SlackAccessDenied(guidance(`${notDone}: writing to ${channelId} is not allowed on this host.`, this.hint('Use list_channels to find writable alternatives.'), 'Retrying unchanged will not help; ask whoever runs this host to check write access.'));
       throw new (this.accessPolicy ? SlackAccessDenied : Error)(
         `${notDone}: this bot may write only to ${this.sendChannels?.join(', ')}, and ${channelId} isn't one of ` +
           'them. ' + this.hint('list_channels marks the conversations it may write to with writable: true. ') + 'Calling again ' +
@@ -2190,7 +2192,7 @@ export class SlackAdapter {
   async resolveFileDownload(channelId: string, fileId: string): Promise<URL> {
     if (!this.accessPolicy) throw new Error('Slack access policy is not configured');
     return withAccessContext('Nothing was fetched', async () => {
-      if (!FILE_ID.test(fileId)) throw new SlackAccessInputError(`Invalid Slack file ID ${JSON.stringify(fileId)}; use a fileId shown by fetch_history or fetch_thread`);
+      if (!FILE_ID.test(fileId)) throw new SlackAccessInputError(`Invalid Slack file ID ${JSON.stringify(fileId)}; use a fileId shown by ${['fetch_history', 'fetch_thread'].filter(this.toolEnabled).join(' or ') || 'a delivered message'}`);
       this.accessPolicy!.requireScope(this.scopes, 'files:read');
       await this.readAccessConversation(channelId);
       return privateFileUrl(await this.readAssociatedFile(channelId, fileId));
@@ -2375,9 +2377,12 @@ export class SlackAdapter {
   }
 
   async sendDM(userId: string, text: string): Promise<{ messageId: string; channelId: string }> {
-    const toChannels = guidance(this.hint(
-      'To reach people, post in a writable channel with send_message.', 'Someone with Slack access can contact the recipient.'),
-      this.toolEnabled('send_message') ? this.hint('list_channels marks where this bot may write with writable: true.', 'Copy channelId from an incoming channel message, or ask someone with Slack access for a writable channel ID.') : '');
+    const toChannels = !this.toolEnabled('send_message') ? 'Someone with Slack access can contact the recipient.'
+      : this.toolEnabled('list_channels')
+        ? 'To reach people, post in a channel with send_message; list_channels marks where this bot may write with ' +
+          'writable: true.'
+        : 'To reach people, post in a writable channel with send_message. Copy channelId from an incoming channel ' +
+          'message, or ask someone with Slack access for a writable channel ID.';
     if (this.disableDms) {
       throw new (this.accessPolicy ? SlackAccessDenied : Error)(
         "Nothing was sent: direct messages are turned off on this host, so send_dm can't reach anyone. Calling " +
@@ -2387,7 +2392,7 @@ export class SlackAdapter {
     // A DM ID starts with D. If the allow-list names none, no DM can be written,
     // so don't open one just to find that out.
     if (this.sendChannels?.length && !this.sendChannels.some((id) => this.hasAccessPolicy ? /^D[A-Z0-9]+$/.test(id) : id.startsWith('D'))) {
-      if (this.accessPolicy) throw new SlackAccessDenied('Nothing was sent: direct-message writes are not allowed on this host. Use list_channels to find writable alternatives. Retrying unchanged will not help; ask whoever runs this host to check write access.');
+      if (this.accessPolicy) throw new SlackAccessDenied(guidance('Nothing was sent: direct-message writes are not allowed on this host.', this.hint('Use list_channels to find writable alternatives.'), 'Retrying unchanged will not help; ask whoever runs this host to check write access.'));
       throw new Error(
         `Nothing was sent: this bot may write only to ${this.sendChannels.join(', ')}, none of them a direct ` +
           "message, so send_dm can't reach anyone. Calling again won't change that; whoever runs this host decides " +

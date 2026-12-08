@@ -55,7 +55,7 @@ export const SLACK_TAG_ONTOLOGY: TagOntology = {
   open: true,
 };
 
-export function buildFeatureSets(disabledTools: readonly string[] = [], policy = false): Record<string, FeatureSetDeclaration> {
+export function buildFeatureSets(policy = false, disabledTools: readonly string[] = []): Record<string, FeatureSetDeclaration> {
   const messagingUses: CapabilityPath[] = [
     ...(toolDefinitions.some(tool => featureSetForTool(tool.name) === MESSAGING_FEATURE_SET && !disabledTools.includes(tool.name))
       ? ['tools' as const] : []),
@@ -100,7 +100,7 @@ export function buildFeatureSets(disabledTools: readonly string[] = [], policy =
   return sets;
 }
 
-export function buildServerCapabilities(disabledTools: readonly string[] = [], policy = false): McplManifest {
+export function buildServerCapabilities(policy = false, disabledTools: readonly string[] = []): McplManifest {
   return {
     version: '0.5',
     pushEvents: true,
@@ -111,7 +111,7 @@ export function buildServerCapabilities(disabledTools: readonly string[] = [], p
       incoming: true,
       typing: true,
     },
-    featureSets: buildFeatureSets(disabledTools, policy),
+    featureSets: buildFeatureSets(policy, disabledTools),
   };
 }
 

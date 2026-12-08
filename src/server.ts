@@ -67,7 +67,7 @@ import { policySubscriptionTool, policyListingTool, toolDefinitions, validateDis
 import { withToolClasses } from './tool-classes.js';
 import { buildFeatureSets, buildServerCapabilities, featureSetForTool, MESSAGING_FEATURE_SET, HISTORY_FEATURE_SET, TYPING_FEATURE_SET } from './feature-sets.js';
 import { ChannelManager, mcplChannelId, parseMcplChannelId, toDescriptor } from './channels.js';
-import { StateTracker, type UploadedFile } from './state.js';
+import { StateTracker, type SentMessage, type UploadedFile } from './state.js';
 import { CapabilityGrant } from './grant.js';
 import { McplRpcError, capabilityDenied } from './errors.js';
 import { toolHint } from './tool-guidance.js';
@@ -132,7 +132,9 @@ function dbg(tag: string, info: Record<string, unknown> = {}): void {
 /** Where the value of each argument a tool requires comes from, for a call that didn't give it. */
 const ARGUMENT_SOURCES = {
   channelId: `${CHANNEL_IDS}.`,
-  messageId: "Copy the message's own id= from where it arrived, or from fetch_history or fetch_thread results.",
+  messageId:
+    "Take it from the message: its id= (reply_message takes its thread= when it shows one, or its rootTs in " +
+    "fetch_history and fetch_thread results), or from fetch_history's ids.",
   threadTs: `${PARENT_IDS}.`,
   userId: "find_user returns each person's userId.",
   emoji: 'Pass an emoji name, such as thumbsup.',
@@ -187,7 +189,7 @@ export function backscrollLine(m: {
 /** Context fetched for addressed delivery before any accepted delivery in this conversation. */
 export function backscrollBlock(
   messages: Parameters<typeof backscrollLine>[0][],
-  where: { channelName?: string; isDM: boolean; isGroupDM?: boolean; truncated?: boolean; policyAttachments?: boolean; attachmentToolEnabled?: boolean },
+  where: { channelName?: string; isDM: boolean; isGroupDM?: boolean; truncated?: boolean; policyAttachments?: boolean; attachmentToolEnabled?: boolean; historyToolDisabled?: boolean },
   historyGranted: boolean = false,
 ): string {
   const attrs: string[] = [];
@@ -201,8 +203,9 @@ export function backscrollBlock(
   // placeholder rather than a silent gap; if even that cannot fit, summarize
   // the older prefix. Both forms count against the same hard byte budget.
   const maxBytes = 32_768;
-  const historyAvailable = historyGranted === true;
-  const unavailable = '; history unavailable: host has not selected feature set slack.history';
+  const historyAvailable = historyGranted === true && !where.historyToolDisabled;
+  const unavailable = where.historyToolDisabled ? '; history unavailable through this server'
+    : '; history unavailable: host has not selected feature set slack.history';
   const lines: string[] = [];
   const summary = (count: number, before?: string) =>
     `[${count} older backscroll ${count === 1 ? 'message' : 'messages'} not shown${historyAvailable ? '; try fetch_history' + (before ? ' latest=' + before : '; follow nextCursor until the omitted window is reached') : unavailable}]`;
@@ -360,7 +363,7 @@ export class SlackMcplServer {
     // Caller-owned options must not change the operator policy after startup.
     this.opts = { ...opts, disabledTools: [...(opts.disabledTools ?? [])] };
     this.slack.toolEnabled = this.toolEnabled;
-    this.grant.setDeclarations(buildFeatureSets(this.declarationDisabledTools()));
+    this.grant.setDeclarations(buildFeatureSets(false, this.declarationDisabledTools()));
     // Once for the server's life: the adapter keeps every handler it's
     // given, and each forwards to whichever connection is being served, so
     // one per connection forwarded each message once per connection served.
@@ -468,7 +471,7 @@ export class SlackMcplServer {
     // the host publishes text-only turns to the conversational locus via
     // channels/publish, so no contextHooks are declared here (same rationale
     // as discord-mcpl; see LOCUS-ROUTING-DESIGN.md).
-    const serverCaps: McplCapabilities = buildServerCapabilities(this.declarationDisabledTools(), this.slack.hasAccessPolicy);
+    const serverCaps: McplCapabilities = buildServerCapabilities(this.slack.hasAccessPolicy, this.declarationDisabledTools());
 
     const capabilities: InitializeCapabilities = {
       tools: {},
@@ -1158,13 +1161,14 @@ export class SlackMcplServer {
   private argumentSource(tool: string, key: keyof typeof ARGUMENT_SOURCES): string {
     if (key === 'channelId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy channelId= from an incoming message.');
     if (key === 'userId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy a uid: from a mention.' + toolHint(" Or copy a message\'s authorId from fetch_history results.", this.toolEnabled));
-    if (key === 'messageId' || key === 'threadTs') {
-      const parent = tool === 'reply_message' || tool === 'fetch_thread' || tool === 'upload_file';
-      return toolHint(
-        parent ? ARGUMENT_SOURCES.threadTs : ARGUMENT_SOURCES.messageId,
-        this.toolEnabled,
-        parent ? "Copy a reply's thread=, or a message's own id= when it shows no thread=." : "Copy messageId from the sending tool's result, or the message's own id= from where it arrived.",
-      );
+    // reply_message's messageId names a thread parent; the other tools' names the message itself.
+    if (key === 'messageId') {
+      return toolHint(ARGUMENT_SOURCES.messageId, this.toolEnabled, tool === 'reply_message'
+        ? "Copy a reply's thread=, or a message's own id= when it shows no thread=."
+        : "Copy the message's own id= from where it arrived, or its messageId from the sending tool's result when that result has one.");
+    }
+    if (key === 'threadTs') {
+      return toolHint(ARGUMENT_SOURCES.threadTs, this.toolEnabled, "Copy a reply's thread=, or a message's own id= when it shows no thread=.");
     }
     return ARGUMENT_SOURCES[key];
   }
@@ -1689,7 +1693,7 @@ export class SlackMcplServer {
       } catch (err) {
         if (err instanceof SlackAccessDenied || err instanceof SlackScopeEvidenceError || failedAccessAdmission(err)) {
           // "Cleanup was not attempted" is the outcome; the explanation keeps only cause and remedy.
-          const why = (explainSlackError(err, { tool: kind === 'file' ? 'delete_file' : 'delete_message', args: { channelId, messageId: id, fileId: id } }) ?? (err instanceof Error ? err.message : String(err)))
+          const why = (explainSlackError(err, { tool: kind === 'file' ? 'delete_file' : 'delete_message', args: { channelId, messageId: id, fileId: id }, toolEnabled: this.toolEnabled }) ?? (err instanceof Error ? err.message : String(err)))
             .replace(/^Nothing was deleted:\s*/, '');
           admissionCauses.push(`Cleanup was not attempted for ${kind} ${id} in ${channelId}: ${why.charAt(0).toUpperCase()}${why.slice(1)}`);
         }
@@ -1750,30 +1754,46 @@ export class SlackMcplServer {
     // whether Slack counts a file's sharing message as one isn't known, hence
     // "may".
     const commentsLeft = toDelete.filter((item): item is UploadedFile => item.kind === 'file' && item.comment && !item.shareTs);
-    const recoveryToolEnabled = (name: string): boolean => {
-      const featureSet = featureSetForTool(name);
-      return this.toolEnabled(name) && (!this.mcplEnabled ||
-        (this.grant.has('tools') && (!featureSet || this.grant.isFeatureSetActive(featureSet))));
+    const ids = "which fetch_history shows, or fetch_thread if the file went into a thread";
+    // What the agent can do about an item left, since no rollback tries it
+    // again: one whose delete can pass can be deleted by its id, and one
+    // Slack refused for good can't be, however often it's asked. A post this
+    // server can't name can be deleted by its id, which fetch_history shows,
+    // or fetch_thread for a reply. With any of those tools disabled by the
+    // operator, a person has to check Slack instead.
+    const canDelete = this.toolEnabled('delete_message');
+    const canFind = canDelete && this.toolEnabled('fetch_history') && this.toolEnabled('fetch_thread');
+    const noticeOnly = 'this server cannot identify it, so do not delete messages based on this notice';
+    // Each post separately, with where it went and when this server recorded
+    // it. That is the time of the record, not of the send, and two posts can
+    // share both, so this does not identify a post either.
+    const unnamedChecks = (posts: SentMessage[]): string => {
+      const where = (post: SentMessage) =>
+        `in ${post.channelId} ${post.threadTs ? `in thread ${post.threadTs}` : 'among top-level messages'}, recorded by this server at ${post.timestamp}`;
+      return posts.length === 1
+        ? `someone with access must manually check Slack for the possible post ${where(posts[0])}; ${noticeOnly}`
+        : `someone with access must manually check Slack for each possible post: ${posts.map(where).join('; ')}; this server cannot identify them, so do not delete messages based on this notice`;
     };
-    const checkManually = (threadTs?: string): string =>
-      "Someone with access must manually check Slack for the possible post" +
-      (threadTs ? ` in thread ${threadTs}` : ' among top-level messages') +
-      "; this server cannot identify it, so do not delete messages based on this notice";
     const mayRemain = left.filter((item) => !item.forGood);
     const refused = left.filter((item) => item.forGood);
     const named = (items: typeof left) => items.map((item) => item.named).join('; ');
     const namedMessageLeft = mayRemain.some((item) => item.kind === 'message' && !item.unnamed);
     const unnamedLeft = mayRemain.some((item) => item.unnamed);
     const remedy = [
-      ...(namedMessageLeft ? [(admissionCauses.length ? 'Once the reported cause is resolved (wait before retrying rate limits or temporary failures), ' : '') + toolHint('delete_message can retry only the known message IDs listed above', recoveryToolEnabled,
-        `${admissionCauses.length ? 's' : 'S'}omeone with access can retry deleting only the known message IDs listed above in Slack`)] : []),
-      ...(unnamedLeft ? [...new Set(toDelete
-        .filter((item) => item.kind === 'message' && item.messageId === undefined)
-        .map((item) => checkManually(item.threadTs)))] : []),
-      ...(mayRemain.some((item) => item.kind === 'file')
-        ? ["No tool here deletes a file, and whoever runs this host can delete it with Slack's files.delete, by its id"]
+      ...(namedMessageLeft ? [(admissionCauses.length ? 'Once the reported cause is resolved (wait before retrying rate limits or temporary failures), ' : '') +
+        (canDelete ? 'delete_message can try a message among them again, by its id'
+          : 'someone with access can try deleting a message among them again in Slack, by its id')] : []),
+      ...(unnamedLeft
+        ? [!canFind
+          ? unnamedChecks(toDelete.filter((item): item is SentMessage => item.kind === 'message' && item.messageId === undefined))
+          : namedMessageLeft
+            ? "fetch_history shows the id of one this server doesn't know (fetch_thread, for one in a thread)"
+            : 'delete_message can delete one by its id, which fetch_history shows (fetch_thread, for one in a thread)']
         : []),
-    ].join('. ');
+      ...(mayRemain.some((item) => item.kind === 'file')
+        ? ["no tool here deletes a file, and whoever runs this host can delete it with Slack's files.delete, by its id"]
+        : []),
+    ].join(', and ');
     const notes = [
       ...admissionCauses,
       ...(this.slack.hasAccessPolicy && confirmedFileDeletes > 0
@@ -1782,20 +1802,30 @@ export class SlackMcplServer {
       ...(left.length > 0
         ? [[
             `Rolled back (${counts} deleted)`,
-            ...(mayRemain.length > 0 ? [`May remain: ${named(mayRemain)}. No rollback tries these again. ${remedy}`] : []),
+            ...(mayRemain.length > 0 ? [`May remain: ${named(mayRemain)}. No rollback tries these again: ${remedy}`] : []),
             ...(refused.length > 0 ? [`Slack refused to delete these, and calling again won't change that: ${named(refused)}`] : []),
           ].join('. ')]
         : []),
-      ...commentsLeft.map(file =>
-        `The comment of uploaded file ${file.fileId} may remain in conversation ${file.channelId}: ` +
-        "this server doesn't know the message that shared the file, so no rollback can delete it. " +
-        checkManually(file.threadTs)),
-
+      ...(!canFind
+        ? commentsLeft.map(file =>
+          `The comment of uploaded file ${file.fileId} may remain in conversation ${file.channelId}: ` +
+          "this server doesn't know the message that shared the file, so no rollback can delete it. " +
+          'Someone with access must manually check Slack for the possible post' +
+          (file.threadTs ? ` in thread ${file.threadTs}` : ' among top-level messages') + `; ${noticeOnly}`)
+        : commentsLeft.length === 1
+          ? [`The comment of uploaded file ${commentsLeft[0].fileId} may remain in conversation ${commentsLeft[0].channelId}: ` +
+            "this server doesn't know the message that shared the file, so no rollback can delete it. delete_message " +
+            `may, by that message's id, ${ids}`]
+          : commentsLeft.length > 1
+            ? [`The comments of uploaded files ${commentsLeft.map((f) => `${f.fileId} in ${f.channelId}`).join(', ')} may remain: ` +
+              "this server doesn't know the messages that shared them, so no rollback can delete them. delete_message " +
+              `may, by those messages' ids, ${ids}`]
+            : []),
     ];
     return {
       checkpoint: params.checkpoint,
       success: true,
-      reason: notes.length > 0 ? notes.map(note => this.slack.hasAccessPolicy ? note.replace(/\.+$/, '') : note).join('. ') + '.' : undefined,
+      reason: notes.length > 0 ? notes.map(note => this.slack.hasAccessPolicy ? note.replace(/\.+$/, '') : note).join('. ') : undefined,
     };
   }
 
@@ -2024,7 +2054,7 @@ export class SlackMcplServer {
       blocks.push(backscrollBlock(backscroll, {
         channelName: meta?.name, isDM: msg.isDM, isGroupDM: this.slack.hasAccessPolicy && meta?.policyGroupDm,
         truncated: backscrollTruncated, policyAttachments: this.slack.hasAccessPolicy,
-        attachmentToolEnabled: this.toolEnabled('fetch_attachment'),
+        attachmentToolEnabled: this.toolEnabled('fetch_attachment'), historyToolDisabled: !this.toolEnabled('fetch_history'),
       }, this.grant.isFeatureSetActive(HISTORY_FEATURE_SET)));
     }
     // Told with the first message the agent gets from here, addressed or not.

@@ -15,6 +15,11 @@ import { toolDefinitions } from '../src/tools.js';
 import { McplConnection, method } from '@animalabs/mcpl-core';
 import { FULL_GRANT, MENTION_EVENT, connectHost, fakeSlack, harness, initialize, until, type Harness } from './harness.js';
 
+// In-process servers read SLACK_SUBSCRIPTIONS_FILE when a mention or a
+// subscription tool reaches subscription state: keep a contributor's own file
+// out of these tests whatever their shell exports.
+delete process.env.SLACK_SUBSCRIPTIONS_FILE;
+
 const pushes = (h: Harness) => h.hostSaw.filter((r) => r.method === method.PUSH_EVENT);
 const pushText = (h: Harness, i: number) =>
   (pushes(h)[i].params as { payload: { content: { text: string }[] } }).payload.content.map((b) => b.text).join('\n');

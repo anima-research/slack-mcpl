@@ -76,7 +76,7 @@ This policy confines conversations and associated files. It does not confine
 the workspace directory: find_user with users:read can return people outside
 dmUsers or admitted conversations (ID, username, real name, display name).
 Conversation-deny-all is not directory-deny-all. Omitting users:read denies
-lookup but affects name resolution. This build has no independent tool-disabling setting. To prevent directory access, omit `users:read` from token grants (also affecting name resolution), or do not connect a host that requires directory confinement. Tool filtering alone cannot replace inbound/publish/rollback gates.
+lookup but affects name resolution. To prevent agent directory lookup while keeping name resolution, set `SLACK_DISABLED_TOOLS=find_user`; to deny directory access to this server entirely, omit `users:read` from token grants (also affecting name resolution). Tool filtering alone cannot replace inbound/publish/rollback gates.
 This is not a sandbox for unrelated host filesystem permissions.
 
 Explicit file references use channelId/fileId rather than private URLs.

@@ -25,7 +25,7 @@ export interface SentMessage {
   messageId?: string;
   channelId: string;
   /** For a post this server can't name, the thread it went into, if any:
-   *  a manual check must not treat this context as a deletion target. */
+   *  fetch_thread finds a reply there, where fetch_history doesn't. */
   threadTs?: string;
   content: string;
   timestamp: string;
@@ -40,7 +40,9 @@ export interface UploadedFile {
   /** The message that shared the file, when Slack's answer named it: it holds
    *  the upload's comment. */
   shareTs?: string;
-  /** Parent thread for a sharing comment, if the upload was threaded. */
+  /** Parent thread for a sharing comment, if the upload was threaded: a
+   *  rollback's manual check names it when the operator disabled a tool its
+   *  usual remedy needs. */
   threadTs?: string;
   /** Whether a comment may have gone out with the file: the upload had one,
    *  and Slack may have shared the file. */
@@ -87,7 +89,7 @@ export class StateTracker {
   }
 
   /** Record a post this server can't name (SentMessage's messageId), with its
-   *  conversation and thread, where rollback requests a manual check, not identification or deletion. */
+   *  conversation and thread, where a rollback says the agent can find it. */
   recordUnnamed(channelId: string, content: string, threadTs?: string): void {
     this.sentItems.push({
       kind: 'message',
