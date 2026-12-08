@@ -222,6 +222,9 @@ export interface HarnessOptions {
   ackReaction?: string;
   subscribeMemberChannels?: boolean;
   backscrollLimit?: number;
+  /** Server class to build; freshServerModule() gives one whose
+   *  SLACK_BACKSCROLL_LIMIT fallback has not been read in this process. */
+  Server?: typeof SlackMcplServer;
   /** What the host answers to push/event (default true). */
   pushAccepted?: boolean;
   /** DMs conversations.list returns besides C1. */
@@ -331,9 +334,17 @@ export function connectHost(server: SlackMcplServer, opts: HarnessOptions = {}) 
   };
 }
 
+let serverModuleInstance = 0;
+/** A separate server module instance, so its process-wide
+ *  SLACK_BACKSCROLL_LIMIT fallback is read afresh. */
+export function freshServerModule(): Promise<typeof import('../src/server.js')> {
+  return import(`../src/server.js?backscroll-limit-test=${serverModuleInstance++}`);
+}
+
 export function harness(opts: HarnessOptions = {}): Harness {
   const { slack, socket, posts, reactions, reads, statuses, historyCalls, uploads, uploadsBegun, deletedMessages, deletedFiles } = fakeSlack(opts);
-  const server = new SlackMcplServer(slack, { subscribeMemberChannels: opts.subscribeMemberChannels, backscrollLimit: opts.backscrollLimit });
+  const Server = opts.Server ?? SlackMcplServer;
+  const server = new Server(slack, { subscribeMemberChannels: opts.subscribeMemberChannels, backscrollLimit: opts.backscrollLimit });
   const { host, hostSaw, served, close } = connectHost(server, opts);
   return { server, socket, host, hostSaw, posts, reactions, reads, statuses, historyCalls, uploads, uploadsBegun, deletedMessages, deletedFiles, served, close };
 }

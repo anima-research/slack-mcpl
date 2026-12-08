@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { method } from '@animalabs/mcpl-core';
-import { FULL_GRANT, MENTION_EVENT, harness, initialize, until, type Harness } from './harness.js';
+import { FULL_GRANT, MENTION_EVENT, freshServerModule, harness, initialize, until, type Harness } from './harness.js';
 
 const pushes = (h: Harness) => h.hostSaw.filter((r) => r.method === method.PUSH_EVENT);
 const pushText = (h: Harness, i: number) =>
@@ -22,7 +22,13 @@ async function ready(h: Harness) {
 
 for (const limit of [0, 7, undefined]) {
   test(`backscroll limit ${limit} controls automatic history without disabling explicit reads`, async (t) => {
-    const h = harness({ backscrollLimit: limit, historyMessages: [{ ts: '100.1', user: 'U2', text: 'earlier context' }] });
+    // Unset: the default, independent of the caller's environment and of any
+    // earlier read of the process-wide fallback.
+    const previous = process.env.SLACK_BACKSCROLL_LIMIT;
+    delete process.env.SLACK_BACKSCROLL_LIMIT;
+    t.after(() => { if (previous !== undefined) process.env.SLACK_BACKSCROLL_LIMIT = previous; });
+    const Server = limit === undefined ? (await freshServerModule()).SlackMcplServer : undefined;
+    const h = harness({ backscrollLimit: limit, Server, historyMessages: [{ ts: '100.1', user: 'U2', text: 'earlier context' }] });
     t.after(() => h.close());
     await ready(h);
 
@@ -43,6 +49,20 @@ for (const limit of [0, 7, undefined]) {
     assert.deepEqual(h.reads, limit === 0 ? ['history:C1'] : ['history:C1', 'history:C1']);
   });
 }
+
+test('zero backscroll delivers a first addressed DM without reading its history', async (t) => {
+  const h = harness({ backscrollLimit: 0, dms: [{ id: 'D2', user: 'U2' }],
+    historyMessages: [{ ts: '100.1', user: 'U2', text: 'earlier context' }] });
+  t.after(() => h.close());
+  await ready(h);
+
+  await h.socket.emitMessage({ type: 'message', channel: 'D2', channel_type: 'im', user: 'U2', text: 'first dm', ts: '5.0' });
+  await until(() => pushes(h).length === 1, 'push/event');
+  assert.match(pushText(h, 0), /first dm/);
+  assert.doesNotMatch(pushText(h, 0), /<backscroll/);
+  assert.deepEqual(h.reads, []);
+  assert.deepEqual(h.historyCalls, []);
+});
 
 test('zero backscroll keeps the auto-subscribe conversation name after an outbound write', async (t) => {
   const h = harness({ backscrollLimit: 0 });

@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { backscrollBlock } from '../src/server.js';
-
-// Give each config case a first read without disturbing the regular module's cache.
-let serverModuleInstance = 0;
-function freshServerModule(): Promise<typeof import('../src/server.js')> {
-  return import(`../src/server.js?backscroll-limit-test=${serverModuleInstance++}`);
-}
+import { accessFixture, ownedTest } from './adapterAccessFixture.js';
+import { freshServerModule } from './harness.js';
 
 const message = (id: number, content: string) => ({id: `${id}.000001`, timestamp: new Date(id * 1000), authorName: 'Ann', content, attachments: []});
 test('oversized backscroll message has an in-position omission placeholder', () => {
@@ -136,37 +132,115 @@ test('an empty retained window still gives pagination instructions', () => {
 });
 
 
-test('backscroll limit is read once, warning only for a rejected value', async (t) => {
+const MENTION_TS = '111.1'; // MENTION_EVENT.ts
+const WARNING = '[slack-mcpl] Invalid SLACK_BACKSCROLL_LIMIT: expected a decimal integer from 0 to 1000; using 50';
+
+/** First addressed delivery in C1 through a server built without backscrollLimit. */
+async function embeddedFirstMention(t: import('node:test').TestContext, raw: string | undefined) {
+  const { harness, initialize, until, FULL_GRANT, MENTION_EVENT } = await import('./harness.js');
+  const { method } = await import('@animalabs/mcpl-core');
+  if (raw === undefined) delete process.env.SLACK_BACKSCROLL_LIMIT;
+  else process.env.SLACK_BACKSCROLL_LIMIT = raw;
+  const h = harness({ Server: (await freshServerModule()).SlackMcplServer,
+    historyMessages: [{ ts: '100.1', user: 'U2', text: 'earlier context' }] });
+  t.after(() => h.close());
+  await initialize(h, true);
+  await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => h.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
+  await h.socket.emitMessage(MENTION_EVENT);
+  await until(() => h.hostSaw.some((r) => r.method === method.PUSH_EVENT), 'delivery');
+  return h.historyCalls;
+}
+
+function restoreLimitAfter(t: import('node:test').TestContext) {
   const previous = process.env.SLACK_BACKSCROLL_LIMIT;
   t.after(() => {
     if (previous === undefined) delete process.env.SLACK_BACKSCROLL_LIMIT;
     else process.env.SLACK_BACKSCROLL_LIMIT = previous;
   });
-  const loadServerPrototype = async () =>
-    (await freshServerModule()).SlackMcplServer.prototype;
+}
+
+test('a server built without backscrollLimit accepts 0 to turn automatic backscroll off', async (t) => {
+  restoreLimitAfter(t);
   const errors = t.mock.method(console, 'error', () => {});
-  for (const raw of ['1000.9', '12oops', '0', '1001', '-1', 'NaN', '', '0x10', '0b10', '1e2', '12.0', '+ 12', '++12', ' 1 2 ', ' +1001 ', '  ', '9'.repeat(2000)]) {
-    process.env.SLACK_BACKSCROLL_LIMIT = raw;
-    const prototype = await loadServerPrototype();
-    const server = Object.create(prototype);
-    assert.equal(server.backscrollLimit, 50, raw);
-    assert.equal(server.backscrollLimit, 50, raw);
-    assert.equal(Object.create(prototype).backscrollLimit, 50, raw);
-    process.env.SLACK_BACKSCROLL_LIMIT = '12';
-    assert.equal(server.backscrollLimit, 50, 'keep the first result');
-    assert.equal(errors.mock.callCount(), 1);
-    assert.deepEqual(errors.mock.calls[0].arguments, [
-      '[slack-mcpl] Invalid SLACK_BACKSCROLL_LIMIT: expected a decimal integer from 1 to 1000; using 50',
-    ]);
+  for (const [raw, expected] of [[undefined, 50], ['0', 0], [' 0 ', 0], ['+0', 0], ['0000', 0], ['7', 7], [' +7 ', 7], ['0050', 50]] as const) {
+    const calls = await embeddedFirstMention(t, raw);
+    assert.deepEqual(calls, expected === 0 ? [] : [{ channel: 'C1', limit: expected, latest: MENTION_TS }], String(raw));
+  }
+  assert.equal(errors.mock.calls.filter((c) => String(c.arguments[0]).includes('SLACK_BACKSCROLL_LIMIT')).length, 0);
+});
+
+test('a server built without backscrollLimit warns without the value and uses 50 for an invalid one', async (t) => {
+  restoreLimitAfter(t);
+  const errors = t.mock.method(console, 'error', () => {});
+  for (const raw of ['', ' ', '-1', '1001', '0junk', '7junk', '0.5', 'off', 'not-a-limit']) {
     errors.mock.resetCalls();
+    const calls = await embeddedFirstMention(t, raw);
+    assert.deepEqual(calls, [{ channel: 'C1', limit: 50, latest: MENTION_TS }], raw);
+    const warnings = errors.mock.calls.map((c) => c.arguments.join(' ')).filter((line) => line.includes('SLACK_BACKSCROLL_LIMIT'));
+    assert.deepEqual(warnings, [WARNING], raw);
   }
-  delete process.env.SLACK_BACKSCROLL_LIMIT;
-  assert.equal(Object.create(await loadServerPrototype()).backscrollLimit, 50);
-  for (const raw of ['1', '0001', '0050', '50', '1000', '+12', ' 12', '12 ', ' +0012 ']) {
-    process.env.SLACK_BACKSCROLL_LIMIT = raw;
-    assert.equal(Object.create(await loadServerPrototype()).backscrollLimit, Number(raw), raw);
-  }
-  assert.equal(errors.mock.callCount(), 0, 'unset and valid values do not warn');
+});
+
+ownedTest('with an access policy, a server built without backscrollLimit does not throw on or echo an invalid value', async (t) => {
+  restoreLimitAfter(t);
+  const errors = t.mock.method(console, 'error', () => {});
+  process.env.SLACK_BACKSCROLL_LIMIT = 'not-a-limit';
+  const { adapter } = accessFixture();
+  assert.ok(adapter.hasAccessPolicy);
+  const server = new (await freshServerModule()).SlackMcplServer(adapter);
+  assert.equal((server as unknown as { backscrollLimit: number }).backscrollLimit, 50);
+  const lines = errors.mock.calls.map((c) => c.arguments.join(' '));
+  assert.ok(lines.includes(WARNING), lines.join('\n'));
+  assert.ok(lines.every((line) => !line.includes('not-a-limit')), lines.join('\n'));
+});
+
+test('without backscrollLimit, SLACK_BACKSCROLL_LIMIT is read at the first addressed delivery and kept for the process', async (t) => {
+  restoreLimitAfter(t);
+  const { harness, initialize, until, FULL_GRANT, MENTION_EVENT } = await import('./harness.js');
+  const { method } = await import('@animalabs/mcpl-core');
+  const { SlackMcplServer: Server } = await freshServerModule();
+  const pushes = (h: { hostSaw: Array<{ method: string }> }) => h.hostSaw.filter((r) => r.method === method.PUSH_EVENT).length;
+  process.env.SLACK_BACKSCROLL_LIMIT = '50';
+  const h = harness({ Server, subscribeMemberChannels: true });
+  t.after(() => h.close());
+  await initialize(h, true);
+  await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => h.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
+  // An ambient delivery does not read the setting.
+  await h.socket.emitMessage({ type: 'message', channel: 'C1', user: 'U2', text: 'chatter', ts: '1.1' });
+  await until(() => pushes(h) === 1, 'ambient delivery');
+  process.env.SLACK_BACKSCROLL_LIMIT = '7';
+  await h.socket.emitMessage({ ...MENTION_EVENT, channel: 'C2', ts: '1.2' });
+  await until(() => pushes(h) === 2, 'first addressed delivery');
+  assert.deepEqual(h.historyCalls, [{ channel: 'C2', limit: 7, latest: '1.2' }]);
+  // Read once: a later server from the same module keeps the first value.
+  process.env.SLACK_BACKSCROLL_LIMIT = '3';
+  const later = harness({ Server });
+  t.after(() => later.close());
+  await initialize(later, true);
+  await later.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => later.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
+  await later.socket.emitMessage(MENTION_EVENT);
+  await until(() => pushes(later) === 1, 'later server delivery');
+  assert.deepEqual(later.historyCalls, [{ channel: 'C1', limit: 7, latest: MENTION_EVENT.ts }]);
+});
+
+test('an explicit backscrollLimit is read at delivery, not when the server is built', async (t) => {
+  const { connectHost, fakeSlack, initialize, until, FULL_GRANT, MENTION_EVENT } = await import('./harness.js');
+  const { method } = await import('@animalabs/mcpl-core');
+  const { SlackMcplServer } = await import('../src/server.js');
+  const { slack, socket, historyCalls } = fakeSlack();
+  const options = { backscrollLimit: 7 };
+  const h = connectHost(new SlackMcplServer(slack, options));
+  t.after(() => h.close());
+  options.backscrollLimit = 0;
+  await initialize(h, true);
+  await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => h.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
+  await socket.emitMessage(MENTION_EVENT);
+  await until(() => h.hostSaw.some((r) => r.method === method.PUSH_EVENT), 'delivery');
+  assert.deepEqual(historyCalls, []);
 });
 
 

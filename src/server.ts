@@ -239,14 +239,17 @@ export function backscrollBlock(
 
 let backscrollLimit: number | undefined;
 
+/** Fallback for a server built without backscrollLimit (the CLI parses the
+ *  variable strictly and passes it). An invalid value warns, without echoing
+ *  it, and uses 50. */
 function readBackscrollLimit(): number {
   const raw = process.env.SLACK_BACKSCROLL_LIMIT?.trim();
   if (raw === undefined) return 50;
   if (/^\+?[0-9]+$/.test(raw)) {
     const n = Number(raw);
-    if (Number.isInteger(n) && n > 0 && n <= 1000) return n;
+    if (Number.isInteger(n) && n >= 0 && n <= 1000) return n;
   }
-  console.error('[slack-mcpl] Invalid SLACK_BACKSCROLL_LIMIT: expected a decimal integer from 1 to 1000; using 50');
+  console.error('[slack-mcpl] Invalid SLACK_BACKSCROLL_LIMIT: expected a decimal integer from 0 to 1000; using 50');
   return 50;
 }
 
@@ -334,11 +337,12 @@ export class SlackMcplServer {
 
   /** How many backscroll messages to fetch for an addressed delivery when no
    *  delivery in the conversation has yet been accepted; zero disables it.
-   *  The CLI passes SLACK_BACKSCROLL_LIMIT parsed strictly at startup
-   *  (backscrollLimit); without that option, read SLACK_BACKSCROLL_LIMIT once
-   *  on first use, sharing the result across server instances. */
+   *  The option is read at each such delivery. The CLI passes
+   *  SLACK_BACKSCROLL_LIMIT parsed at startup; without that option, read
+   *  SLACK_BACKSCROLL_LIMIT once on first use, sharing the result across
+   *  server instances. */
   private get backscrollLimit(): number {
-    return this.opts?.backscrollLimit ?? (backscrollLimit ??= readBackscrollLimit());
+    return this.opts.backscrollLimit ?? (backscrollLimit ??= readBackscrollLimit());
   }
 
   /** Conversations muted with unsubscribe_channel while every member channel
@@ -1893,8 +1897,8 @@ export class SlackMcplServer {
     let meta: Awaited<ReturnType<typeof this.slack.getConversationMeta>> | undefined;
     let backscroll: Awaited<ReturnType<typeof this.slack.fetchHistory>>['messages'] = [];
     let backscrollTruncated = false;
-    const backscrollLimit = this.backscrollLimit;
     if (isFirstInteraction && isAddressed) {
+      const backscrollLimit = this.backscrollLimit;
       if (backscrollLimit > 0) {
         const backscrollAbort = new AbortController();
         this.backscrollAborts.add(backscrollAbort);
