@@ -96,3 +96,20 @@ test('an allow-listed bot still needs the policy-admitted user identity in a one
   await send('4.0', 'U1');
   assert.deepEqual(received.map(m => [m.id, m.isBot, m.isDM]), [['4.0', true, true]]);
 });
+
+test('a verified unlisted user-only bot is refused before policy admission work', async t => {
+  virtualClock(t);
+  const f = accessFixture({ botMessages: ['BOTHER'] });
+  f.web.users.info = async () => ({ user: { name: 'other', is_bot: true } });
+  const received: SlackMessageData[] = [];
+  f.adapter.onMessage(msg => received.push(msg));
+  const send = (ts: string, text = '<@UBOT> hi') => f.emit({
+    type: 'message', user: 'UDENIED', channel: 'C1', channel_type: 'channel', text, ts,
+  });
+  await send('1.0'); // The first event classifies UDENIED.
+  assert.deepEqual(f.methods(), ['info']);
+  await send('2.0');
+  await send('3.0', 'ambient'); // Nor does it take a slot in the ambient backlog.
+  assert.deepEqual(f.methods(), ['info'], 'a known unlisted bot spends no further admission lookup');
+  assert.equal(received.length, 0);
+});

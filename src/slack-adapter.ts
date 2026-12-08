@@ -2915,8 +2915,11 @@ export class SlackAdapter {
     // Check both authenticated identities, including bot events without a user.
     if (this.botUserId !== null && event.user === this.botUserId) return;
     if (this.botId && event.bot_id === this.botId) return;
+    // In list mode a user already classified as a bot is refused here, before
+    // either queue spends a backlog slot or admission on it.
     const fromBot = !!event.bot_id || event.subtype === 'bot_message' ||
-      (!!this.botMessages && event.user === 'USLACKBOT');
+      (!!this.botMessages && event.user === 'USLACKBOT') ||
+      (Array.isArray(this.botMessages) && !!event.user && this.botUsers.has(event.user));
     const botAllowed = this.botMessages === 'all' ||
       Array.isArray(this.botMessages) && this.botMessages.some((id) => id === event.bot_id || id === event.user);
     if (fromBot && !botAllowed) return;
