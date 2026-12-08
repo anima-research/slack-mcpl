@@ -19,7 +19,9 @@
   own `/proc/self/environ`, and therefore its Slack tokens and any other secret
   in its environment. Enable unrestricted mode only where the agent is already
   trusted with those credentials. Both modes bound reads from the opened file
-  in bytes, and refuse a read not finished 5 seconds after it started;
+  in bytes, and refuse a read not finished 5 seconds after it started; in
+  unrestricted mode, while two path reads, timed out or not, are still
+  waiting on the filesystem, a new path read is refused until one returns;
   optional `maxBytes` sets a per-file cap from 1 byte to 1 GiB, defaulting to
   5 MiB. Inline content keeps its 5 MiB cap. Whole files may occupy multiple
   memory copies; this is not a process-memory or concurrency limit.

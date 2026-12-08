@@ -6,7 +6,7 @@ import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from '../src/content.js';
 import { PathUploadReader, validatePathUploadPolicy, RESTRICTED_UPLOAD_WORKER_SOURCE } from '../src/upload-path.js';
@@ -512,6 +512,39 @@ test('a spawn that throws, as Node does for ENOMEM, is refused as a reader that 
   assert.deepEqual(await r.read(join(h.root, 'file')), Buffer.from('safe'));
 });
 
+test('an interpreter that does not exist fails as Node really fails a spawn: refused once as a reader that cannot start, the failed child killed natively, and the root usable then released', async (t) => {
+  // Node's own ENOENT sequence, not a scripted child: spawn() returns a child
+  // with its stdio streams and no pid, then reports the failure as 'error'
+  // (stdin's write may fail too, depending on the release) and 'close' with
+  // the negative errno. kill() on that child goes to Node's native handle.
+  const h = fixture(t), r = reader(t, h.root), python: string = (r as any).python, rootFd: number = (r as any).roots[0].fd;
+  const prototype: any = childProcess.ChildProcess.prototype, kill = prototype.kill, original = childProcess.spawn;
+  const kills: boolean[] = [], spawned: { child: any; stdio: boolean; pid: unknown; closed: Promise<unknown> }[] = [];
+  t.mock.method(prototype, 'kill', function (this: any, signal: unknown) {
+    const killed = kill.call(this, signal); kills.push(killed); return killed;
+  });
+  replaceSpawn(t, (...args: any[]) => {
+    const child = (original as any)(...args);
+    spawned.push({ child, stdio: Boolean(child.stdin && child.stdout && child.stderr), pid: child.pid,
+      closed: new Promise((done) => child.once('close', done)) });
+    return child;
+  });
+  (r as any).python = join(h.base, 'missing', 'python3');
+  await assert.rejects(r.read(join(h.root, 'file')), { message: COULD_NOT_START });
+  assert.equal(spawned.length, 1);
+  const [{ child, stdio, pid, closed }] = spawned;
+  assert.equal(stdio, true); assert.equal(pid, undefined);
+  await closed;
+  assert.equal(child.exitCode, -os.constants.errno.ENOENT);
+  // The failed child was killed, and Node's kill found no process to signal.
+  assert.ok(kills.length >= 1); assert.ok(kills.every((killed) => killed === false));
+  assert.equal((r as any).children.size, 0);
+  (r as any).python = python;
+  assert.deepEqual(await r.read(join(h.root, 'file')), Buffer.from('safe'));
+  r.close();
+  assert.throws(() => fstatSync(rootFd), /bad file descriptor|EBADF/);
+});
+
 for (const stall of ['open', 'read'] as const) {
   test(`an unrestricted ${stall} that does not return is refused when its time is up, and its file closed when it does`, async (t) => {
     let finish!: () => void, closed = 0, reads = 0;
@@ -541,6 +574,82 @@ for (const stall of ['open', 'read'] as const) {
     assert.equal(closed, 1); assert.equal(reads, stall === 'read' ? 1 : 0);
   });
 }
+
+const TOO_MANY = 'Upload path read refused: 2 earlier path reads are still waiting on the filesystem, ' +
+  "the most this connector lets run at once. This is on the connector's side, not the path's. Calling again may work " +
+  `once they return; if it keeps being refused, ${ASK} to check the filesystem the files are on`;
+
+test('unrestricted reads take one of two slots before opening and keep it until their I/O returns, past their timeout too', async (t) => {
+  // Node can't cancel a stalled open or read; each holds a libuv pool thread,
+  // a descriptor and its buffers until it returns.
+  const stalls: (() => void)[] = [], opened: string[] = [];
+  let closed = 0;
+  const handle = {
+    stat: async () => ({ isFile: () => true, size: 4 }),
+    read: async (data: Buffer, offset: number, length: number) => {
+      const bytesRead = offset === 0 && length > 4 ? data.write('safe', offset) : 0;
+      return { bytesRead };
+    },
+    close: async () => { closed++; },
+  };
+  const mock = t.mock.method(fsPromises, 'open', async (path: string) => {
+    opened.push(path);
+    if (path.startsWith('/mnt/missing/')) throw new Error('ENOENT');
+    if (path.startsWith('/mnt/unresponsive/')) await new Promise<void>((done) => stalls.push(done));
+    return handle;
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => { for (const finish of stalls) finish(); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
+  const turn = () => new Promise((done) => setImmediate(done));
+  const outcome = (read: Promise<Buffer>) => read.then((data) => data.toString(), (error: Error) => error.message);
+  // Reads that finish or fail give their slot back.
+  for (const name of ['one', 'two', 'three']) {
+    assert.match(await outcome(r.read(`/mnt/missing/${name}`)), /^Upload path is unreadable/);
+  }
+  assert.equal(await outcome(r.read('/mnt/ok/first')), 'safe');
+  // Two at once take both slots while still within their time: a third
+  // started with them is refused before it opens anything.
+  const one = outcome(r.read('/mnt/unresponsive/one')), two = outcome(r.read('/mnt/unresponsive/two'));
+  assert.equal(await outcome(r.read('/mnt/ok/second')), TOO_MANY);
+  await turn();
+  assert.deepEqual(opened.slice(-2), ['/mnt/unresponsive/one', '/mnt/unresponsive/two']);
+  // Timed out, they keep their slots until their opens return.
+  t.mock.timers.tick(5000);
+  assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
+  assert.equal(await outcome(r.read('/mnt/ok/third')), TOO_MANY);
+  assert.equal(opened.some((path) => path.startsWith('/mnt/ok/') && path !== '/mnt/ok/first'), false);
+  // One returns: it is closed and its slot given back. A read in time, and
+  // one made as soon as that answers, each go through.
+  stalls[0]!();
+  await turn();
+  assert.equal(closed, 2);
+  assert.equal(await r.read('/mnt/ok/fourth').then(() => outcome(r.read('/mnt/ok/fifth'))), 'safe');
+  stalls[1]!();
+  await turn();
+  assert.equal(closed, 5);
+  assert.equal(await outcome(r.read('/mnt/ok/sixth')), 'safe');
+});
+
+test('real unrestricted reads stalled in libuv: of four started at once two are admitted, and they keep their slots past their timeout until their I/O returns', () => {
+  // The child fills libuv's pool with opens of FIFOs no one writes to, so the
+  // reader's own opens wait for real; see uploadPathStallChild.ts.
+  const result = childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'test/uploadPathStallChild.ts'], {
+    encoding: 'utf8', timeout: 30000, env: { ...process.env, UV_THREADPOOL_SIZE: '4' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const timeout = timedOut('Upload path read');
+  assert.deepEqual(JSON.parse(result.stdout), {
+    started: [{ refused: TOO_MANY }, { refused: TOO_MANY }],
+    pendingWhileStalled: [true, true],
+    afterTimeout: [{ refused: timeout }, { refused: timeout }],
+    refusedAfterTimeout: { refused: TOO_MANY },
+    outstandingBeforeRelease: 2,
+    outstandingAfterRelease: 0,
+    afterRelease: { read: 'safe' },
+  });
+});
 
 test('a root moved once the walk has found it is refused, not taken as its own expected path', async (t) => {
   // The worker's walk from / finds the pinned root at its canonical path; a

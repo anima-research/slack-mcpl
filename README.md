@@ -215,8 +215,15 @@ a read not finished 5 s after it started is refused, and nothing is uploaded.
 Node can't cancel file I/O it has started, and SIGKILL doesn't end a restricted
 worker until its I/O returns, so a refused read's I/O may still be running: its
 file is closed when that I/O returns, and a restricted reader keeps its roots
-open until its worker has exited. How large a file can go in practice also
-depends on the disk and the link to Slack.
+open until its worker has exited. In unrestricted mode at most two path reads
+have file I/O outstanding at once: a read takes one of two slots before it
+opens anything and gives it back only when its I/O, close included, returns,
+even after its timeout. While both are taken, a new path read is refused
+without opening anything, and the refusal says calling again may work once
+they return. Until its I/O returns, each read holds at most one of Node's file
+I/O threads (four by default, shared with the DNS lookups for Slack's
+requests), one descriptor, and buffers of up to `maxBytes` and one byte. How
+large a file can go in practice also depends on the disk and the link to Slack.
 
 For an embedded server, the corresponding `SlackMcplServer` option is
 `pathUploads: {mode: 'restricted', directories: ['/srv/reports']}` or

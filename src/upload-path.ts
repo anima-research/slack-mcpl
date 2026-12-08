@@ -78,6 +78,18 @@ function timedOut(what: string): Error {
     `Calling again may work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} ` +
     'to check the filesystem the file is on');
 }
+/** How many unrestricted reads may have I/O outstanding at once. A read takes
+ *  a slot before it opens anything and gives it back only when its I/O, close
+ *  included, has returned, even if that is long after its timeout: Node can't
+ *  cancel a stalled open or read. Each read waits on one open, stat, read or
+ *  close at a time, so holds at most one of libuv's threads (4 by default,
+ *  shared with DNS lookups for Slack's requests and all other file I/O), one
+ *  descriptor, and buffers of at most maxBytes and one byte. Two leave at
+ *  least half the default pool to the rest of the connector. */
+const READ_SLOTS = 2;
+const TOO_MANY_READS = `Upload path read refused: ${READ_SLOTS} earlier path reads are still waiting on the filesystem, ` +
+  "the most this connector lets run at once. This is on the connector's side, not the path's. " +
+  `Calling again may work once they return; if it keeps being refused, ${ASK} to check the filesystem the files are on`;
 const NOT_ABSOLUTE = `Upload path must be absolute without NUL. ${SAME_PATH}: give the file's full path, starting with /`;
 const CLOSED = `Path upload reader is closed: the connector is closing or closed. Calling again won't help until whoever runs it starts it again`;
 const COULD_NOT_START = `Could not start restricted upload reader: ${HOST_FAULT}`;
@@ -267,6 +279,8 @@ export class PathUploadReader {
   private python?: string;
   private children = new Map<ChildProcess, () => void>();
   private closed = false;
+  /** Unrestricted reads whose I/O hasn't returned, timed out or not. */
+  private readsOutstanding = 0;
 
   constructor(policy: PathUploadConfig) {
     this.policy = validatePathUploadPolicy(policy);
@@ -402,12 +416,18 @@ export class PathUploadReader {
 
   /** Node can't cancel file I/O once started, as on an unresponsive network
    *  filesystem: a read past its time is refused then, and abandoned, its
-   *  file closed when its I/O returns. */
+   *  file closed when its I/O returns. It holds one of READ_SLOTS from before
+   *  its open until then. */
   private readUnrestricted(path: string): Promise<Buffer> {
+    if (this.readsOutstanding >= READ_SLOTS) return Promise.reject(new Error(TOO_MANY_READS));
+    this.readsOutstanding++;
     let late = false;
     return new Promise((resolveRead, reject) => {
       const timeout = setTimeout(() => { late = true; reject(timedOut('Upload path read')); }, READ_TIMEOUT_MS);
-      this.readUnrestrictedFile(path, () => late).then(resolveRead, reject).finally(() => clearTimeout(timeout));
+      this.readUnrestrictedFile(path, () => late).finally(() => {
+        clearTimeout(timeout);
+        this.readsOutstanding--;
+      }).then(resolveRead, reject);
     });
   }
 
@@ -417,6 +437,11 @@ export class PathUploadReader {
         `if it exists, ${ASK} to make it readable to the connector's account`);
     });
     const abandoned = () => timedOut('Upload path read');
+    // A buffer of the size fstat gave and one byte more, to see a file that
+    // grew; growth is read on in chunks, never past the limit and one byte.
+    // They are joined after the close, so no copy is held while it waits.
+    const chunks: Buffer[] = [];
+    let size = 0;
     try {
       if (late()) throw abandoned();
       const stat = await file.stat();
@@ -424,10 +449,7 @@ export class PathUploadReader {
       if (!stat.isFile()) throw new Error(NOT_REGULAR);
       const limit = this.policy.maxBytes;
       if (stat.size > limit) throw tooLarge(limit);
-      // A buffer of the size fstat gave and one byte more, to see a file that
-      // grew; growth is read on in chunks, never past the limit and one byte.
-      const chunks: Buffer[] = [];
-      let buffer = Buffer.alloc(stat.size + 1), filled = 0, size = 0;
+      let buffer = Buffer.alloc(stat.size + 1), filled = 0;
       for (;;) {
         const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, null);
         if (late()) throw abandoned();
@@ -440,7 +462,7 @@ export class PathUploadReader {
         }
       }
       chunks.push(buffer.subarray(0, filled));
-      return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
     } finally { await file.close(); }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
   }
 }
