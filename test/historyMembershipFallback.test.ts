@@ -1343,3 +1343,47 @@ test('fallback history A/B/C recovers without re-stamping the known refusal', as
   assert.doesNotThrow(() => h.adapter.assertKnownDeliveryAdmission(PIN));
   assert.equal(calls, 3);
 });
+
+test('refresh skips already registered pins before their history proof', async (t) => {
+  const { FULL_GRANT, until } = await import('./harness.js');
+  const { method } = await import('@animalabs/mcpl-core');
+  t.mock.method(console, 'error', () => {});
+  const h = fixture({ scopes: ['channels:history', 'chat:write'] });
+  const server = new SlackMcplServer(h.adapter), host = connectHost(server);
+  t.after(() => host.close());
+  await initialize(host, true);
+  await host.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => (server as any).registering === undefined, 'registration');
+  assert.equal(h.calls.filter(c => c.method === 'history').length, 1, 'registration proved the pin');
+  // A transient proof failure would abort the refresh if the registered pin were proven again.
+  h.fail(Object.assign(new Error('offline'), { code: ErrorCode.RequestError }));
+  const response = await host.host.sendRequest('tools/call', { name: 'refresh_channels', arguments: {} }) as any;
+  assert.notEqual(response.isError, true, JSON.stringify(response));
+  const refreshed = JSON.parse(response.content[0].text);
+  assert.equal(refreshed.visible, 1);
+  assert.deepEqual(refreshed.added, []);
+  assert.match(refreshed.note, /includes 1 already registered ID\(s\) seen in this scan; their access was not rechecked/);
+  assert.equal(h.calls.filter(c => c.method === 'history').length, 1, 'no proof for a registered pin');
+  // Real operations still prove the pin afresh.
+  await assert.rejects(h.adapter.sendMessage(PIN, 'hi'));
+  assert.equal(h.calls.filter(c => c.method === 'history').length, 2);
+  assert.equal(h.calls.some(c => c.method === 'post'), false);
+});
+
+test('list_channels reports its own deadline, not a rate limit, when pins run out of call time', async (t) => {
+  const pins = Array.from({ length: 24 }, (_, i) => `CPIN${i + 10}`);
+  const h = fixture({ scopes: ['channels:history', 'chat:write'], writeChannels: pins, fallback: pins });
+  const host = connectHost(new SlackMcplServer(h.adapter));
+  t.after(() => host.close());
+  await initialize(host, false);
+  h.calls.length = 0;
+  const response = await host.host.sendRequest('tools/call', { name: 'list_channels', arguments: {} }) as any;
+  assert.notEqual(response.isError, true, JSON.stringify(response));
+  const text = response.content.map((c: any) => c.text).join('\n');
+  // Slots 1.2 s apart; a 10-second request must start by 15 s into the 25-second call: 13 proofs fit.
+  assert.equal(h.calls.filter(c => c.method === 'history').length, 13);
+  for (const id of pins.slice(0, 13)) assert.match(text, new RegExp(id));
+  assert.match(text, /25-second deadline left no room/);
+  assert.doesNotMatch(text, /rate-limited/);
+  assert.equal((h.adapter as any).eventAdmissionQueue.length, 0, 'the late slot left the queue');
+});

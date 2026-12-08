@@ -24,6 +24,7 @@
   other admitted conversations can still be returned. Background candidate-local
   failures, including missing_scope, are skipped and counted. Unresolved pin failures remain counted across type/scope restarts, which do not retry the pin loop; a restarted metadata scan can reconcile a pin by successful admission or definitive denial; foreground
   authentication refusals still fail the listing.
+- refresh_channels skips pins already registered with the host before their history proof, counting them as seen rather than freshly admitted; their operations still prove access. A foreground pin that cannot get an admission slot within the call stops the scan with the call-deadline (or rate-limit) notice, like a paged candidate.
 - Explicit policy also changes list_channels/refresh_channels descriptions and includeNonMember schema guidance, subscription tool descriptions and advertised
   feature-set guidance to describe admitted conversations rather than an
   unrestricted workspace inventory. Unset-policy descriptions are unchanged.

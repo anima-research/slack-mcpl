@@ -322,6 +322,8 @@ export interface SlackListing {
   leftOut: string[];
   /** Already-registered IDs seen in this scan but not re-admitted by refresh. */
   skippedKnown?: number;
+  /** Of those, the attested fallback pins skipped before their history proof. */
+  skippedKnownPins?: number;
   /** Background candidates skipped because fresh admission failed, or, in a
    *  foreground scan, the candidates its early stop left unchecked (at least 1). */
   admissionFailures?: number;
@@ -1473,14 +1475,29 @@ export class SlackAdapter {
     let admissionFailures = 0;
     const failedPins = new Set<string>();
     const pinned: SlackConversationInfo[] = [];
+    // Refresh only registers new IDs: a registered pin is counted as seen, not
+    // proven, and its own operations still need fresh admission.
+    const knownPins = new Set<string>();
+    const skipped = (more: Iterable<string> = []) => {
+      const ids = new Set([...knownPins, ...more]);
+      return ids.size ? { skippedKnown: ids.size, ...(knownPins.size ? { skippedKnownPins: knownPins.size } : {}) } : {};
+    };
     for (const id of this.accessPolicy?.historyMembershipFallbacks(this.scopes) ?? []) {
       checkCurrent();
       if (!this.accessPolicy!.usesHistoryMembershipFallback(id, this.scopes)) break;
+      if (known?.(id)) { knownPins.add(id); continue; }
       for (let attempts = 0; ; attempts++) {
         checkCurrent();
         // Like a foreground listing candidate: bounded by its call, never evicted as ambient work.
         const slot = await this.paceEventAdmission(id, { addressed: false }, waitOut ? undefined : latestRequestStart() ?? Infinity);
         checkCurrent();
+        if (!slot && !waitOut) {
+          // As for a paged candidate: return the proven pins, saying why the scan stopped.
+          const cooldown = this.admissionCooldownUntil - clock.monotonic();
+          return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(),
+            ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1,
+            admissionStop: cooldown > 0 ? { reason: 'rate_limited', retryAfterSeconds: cooldown / 1000 } : { reason: 'call_deadline' } };
+        }
         if (!slot) {
           failedPins.add(id);
           console.error(`[slack-mcpl] Registration incomplete: admission for ${id} retired before proof; retry refresh_channels after the backlog clears or restart after shutdown.`);
@@ -1504,7 +1521,7 @@ export class SlackAdapter {
           // registration isolates exhausted candidates, just like metadata admission.
           const unverifiable = !!wait || err instanceof OutOfCallTime;
           const code = slackRefusal(err);
-          if (!waitOut && wait?.why === 'limited') return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(), admissionFailures: admissionFailures + failedPins.size + 1 };
+          if (!waitOut && wait?.why === 'limited') return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(), ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1 };
           if (!waitOut && ['invalid_auth', 'not_authed', 'token_revoked', 'account_inactive'].includes(code ?? '')) throw err;
           const stale = (err instanceof SlackAccessDenied && err.authoritative && !(err instanceof SlackAccessGrantDenied)) || ['not_in_channel', 'channel_not_found', 'invalid_channel_id'].includes(code ?? '');
           if (!waitOut && (unverifiable || !stale)) throw err;
@@ -1515,11 +1532,11 @@ export class SlackAdapter {
       }
     }
     // A scope change can also land between the last pin and this continuation.
-    if (this.scopes?.includes('channels:read')) pinned.length = 0;
+    if (this.scopes?.includes('channels:read')) { pinned.length = 0; knownPins.clear(); }
     // Keep unresolved pin failures across scope restarts, but reconcile each
     // ID when the metadata scan retries it successfully or definitively denies it.
     let types = this.readableTypes();
-    if (this.accessPolicy && Array.isArray(this.scopes) && types.length === 0) return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.conversationTypes(), ...(admissionFailures + failedPins.size ? { admissionFailures: admissionFailures + failedPins.size } : {}) };
+    if (this.accessPolicy && Array.isArray(this.scopes) && types.length === 0) return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.conversationTypes(), ...skipped(), ...(admissionFailures + failedPins.size ? { admissionFailures: admissionFailures + failedPins.size } : {}) };
     let out: SlackConversationInfo[] = [...pinned];
     const rowScopes = new Map(pinned.map(info => [info.id, 'channels:history']));
     let cursor: string | undefined;
@@ -1534,7 +1551,7 @@ export class SlackAdapter {
         const needed = rowScopes.get(row.id);
         return (!needed || this.scopes?.includes(needed)) && (!this.rejectedPrivatePins.has(row.id) || !this.accessPolicy?.usesHistoryMembershipFallback(row.id, this.scopes));
       }) : out, leftOut: this.conversationTypes().filter((type) => !types.includes(type)),
-      ...(skippedKnown.size ? { skippedKnown: skippedKnown.size } : {}),
+      ...skipped(skippedKnown),
       ...(truncation ? { truncation } : {}),
       ...(admissionFailures + failedPins.size ? { admissionFailures: admissionFailures + failedPins.size } : {}),
     });
@@ -1546,10 +1563,11 @@ export class SlackAdapter {
       const now = this.readableTypes();
       if (now.join(',') === types.join(',')) return false;
       // A new metadata grant invalidates synthetic pins even at the page cap.
-      if (this.scopes?.includes('channels:read') && pinned.length) {
+      if (this.scopes?.includes('channels:read') && (pinned.length || knownPins.size)) {
         const synthetic = new Set(pinned.map(info => info.id));
         out = out.filter(info => !synthetic.has(info.id));
         pinned.length = 0;
+        knownPins.clear();
       }
       // No restart can fetch another page: preserve rows for the cap return.
       if (pages >= this.pagination.conversations) return true;

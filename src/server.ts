@@ -1444,7 +1444,7 @@ export class SlackMcplServer {
       );
     }
     const gone = () => this.conn !== conn || !!conn?.isClosed;
-    const { conversations: convs, leftOut: typesLeftOut, truncation, admissionFailures, admissionStop, skippedKnown = 0 } = await (this.slack.hasAccessPolicy
+    const { conversations: convs, leftOut: typesLeftOut, truncation, admissionFailures, admissionStop, skippedKnown = 0, skippedKnownPins } = await (this.slack.hasAccessPolicy
       ? this.slack.listConversations(false, undefined, () => !gone(), id => !!this.channelManager.get(mcplChannelId(id)))
       : this.slack.listConversations());
     const visible = convs.length + skippedKnown;
@@ -1493,7 +1493,7 @@ export class SlackMcplServer {
             ? 'No conversation was registered.'
             : truncation ? 'No additional conversations were registered from this incomplete scan.'
             : 'No new conversations: the host already has every one this listing found.') + leftOut +
-        (typesLeftOut.length > 0 ? ` ${leftOutNote(typesLeftOut, this.slack.hasAccessPolicy && convs.some(c => c.kind === 'channel'), this.slack.hasHistoryFallbackPins)}` : '') + incompleteNote + knownNote,
+        (typesLeftOut.length > 0 ? ` ${leftOutNote(typesLeftOut, this.slack.hasAccessPolicy && (convs.some(c => c.kind === 'channel') || !!skippedKnownPins), this.slack.hasHistoryFallbackPins)}` : '') + incompleteNote + knownNote,
     };
   }
 
