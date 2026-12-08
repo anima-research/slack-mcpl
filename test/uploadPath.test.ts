@@ -174,7 +174,9 @@ test('constructor failure closes previously pinned roots and close is idempotent
   const mock = t.mock.method(fs, 'openSync', (...args: any[]) => { const fd = (original as any)(...args); fds.push(fd); return fd; });
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [h.root, join(h.base, 'missing')] }));
-  assert.equal(fds.length, 1); assert.throws(() => fstatSync(fds[0]), /bad file descriptor|EBADF/);
+  // The first root's pin, and the startup opens of its ancestors.
+  assert.ok(fds.length > 1);
+  for (const fd of fds) assert.throws(() => fstatSync(fd), /bad file descriptor|EBADF/);
   const r = reader(t, h.root); r.close(); r.close();
   assert.throws(() => fstatSync(fds.at(-1)!), /bad file descriptor|EBADF/);
 });
@@ -232,26 +234,33 @@ async function runWorker(t: any, root: string, parts: string[], source: string, 
   const stdout: Buffer[] = [], stderr: Buffer[] = [];
   child.stdout!.on('data', (data) => stdout.push(data)); child.stderr!.on('data', (data) => stderr.push(data));
   const timeout = setTimeout(() => child.kill('SIGKILL'), 5000);
-  child.stdin!.end(JSON.stringify({ root: realpathSync(root), parts, limit }));
+  child.stdin!.end(JSON.stringify({ root: realpathSync(root), pinned: realpathSync(root), parts, limit }));
   try {
     const code = await new Promise<number | null>((done, reject) => { child.on('close', done); child.on('error', reject); });
     return { code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString() };
   } finally { clearTimeout(timeout); closeSync(fd); }
 }
 const py = (text: string) => JSON.stringify(text);
+/** `source` with its first `anchor` replaced. A worker change that drops the
+ *  anchor fails the test here, rather than leaving the injection uninstalled
+ *  and the property it exercises untested. */
+function inject(source: string, anchor: string, replacement: string): string {
+  assert.ok(source.includes(anchor), `worker source no longer contains ${JSON.stringify(anchor)}`);
+  return source.replace(anchor, replacement);
+}
 function observeReads(source: string, marker: string) {
-  return source.replace('\nMAX_LIMIT = ', `\noriginal_read = os.read\ndef observed_read(fd, size):\n    with open(${py(marker)}, 'w') as marker: marker.write('read')\n    return original_read(fd, size)\nos.read = observed_read\nMAX_LIMIT = `);
+  return inject(source, '\nMAX_LIMIT = ', `\noriginal_read = os.read\ndef observed_read(fd, size):\n    with open(${py(marker)}, 'w') as marker: marker.write('read')\n    return original_read(fd, size)\nos.read = observed_read\nMAX_LIMIT = `);
 }
 
 for (const schedule of ['file-before-admission', 'parent-before-leaf', 'file-after-read', 'root-before-admission', 'unlinked-file'] as const) {
   test(`actual descriptor checks reject deterministic mutation: ${schedule}`, async (t) => {
     const h = fixture(t), marker = join(h.base, 'read-marker');
     let source = observeReads(RESTRICTED_UPLOAD_WORKER_SOURCE, marker);
-    if (schedule === 'file-before-admission') source = source.replace('    info = os.fstat(file)', `    os.rename(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.outside, 'moved'))})\n    info = os.fstat(file)`);
-    if (schedule === 'parent-before-leaf') source = source.replace('    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(join(h.outside, 'moved-parent'))})\n    file = opened(parts[-1]`);
-    if (schedule === 'file-after-read') source = source.replace("    if size > LIMIT: refuse('TOO_LARGE')\n    beneath(file, canonical)", `    if size > LIMIT: refuse('TOO_LARGE')\n    os.rename(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.outside, 'moved'))})\n    beneath(file, canonical)`);
-    if (schedule === 'root-before-admission') source = source.replace('    info = os.fstat(file)', `    os.rename(${py(h.root)}, ${py(join(h.outside, 'moved-root'))})\n    info = os.fstat(file)`);
-    if (schedule === 'unlinked-file') source = source.replace('    info = os.fstat(file)', `    os.unlink(${py(join(h.root, 'nested', 'file'))})\n    info = os.fstat(file)`);
+    if (schedule === 'file-before-admission') source = inject(source, '    info = os.fstat(file)', `    os.rename(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.outside, 'moved'))})\n    info = os.fstat(file)`);
+    if (schedule === 'parent-before-leaf') source = inject(source, '    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(join(h.outside, 'moved-parent'))})\n    file = opened(parts[-1]`);
+    if (schedule === 'file-after-read') source = inject(source, "    if size > LIMIT: refuse('TOO_LARGE')\n    beneath(file, pinned)", `    if size > LIMIT: refuse('TOO_LARGE')\n    os.rename(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.outside, 'moved'))})\n    beneath(file, pinned)`);
+    if (schedule === 'root-before-admission') source = inject(source, '    info = os.fstat(file)', `    os.rename(${py(h.root)}, ${py(join(h.outside, 'moved-root'))})\n    info = os.fstat(file)`);
+    if (schedule === 'unlinked-file') source = inject(source, '    info = os.fstat(file)', `    os.unlink(${py(join(h.root, 'nested', 'file'))})\n    info = os.fstat(file)`);
     const result = await runWorker(t, h.root, ['nested', 'file'], source);
     assert.equal(result.code, 1); assert.equal(result.stdout.length, 0);
     assert.equal(result.stderr, schedule === 'root-before-admission' ? 'ROOT_CHANGED' : 'OUTSIDE');
@@ -261,14 +270,14 @@ for (const schedule of ['file-before-admission', 'parent-before-leaf', 'file-aft
 
 test('dirfd traversal does not follow an ancestor swapped to an outside symlink', async (t) => {
   const h = fixture(t);
-  const source = RESTRICTED_UPLOAD_WORKER_SOURCE.replace('    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(join(h.root, 'moved-nested'))})\n    os.symlink(${py(h.outside)}, ${py(join(h.root, 'nested'))})\n    file = opened(parts[-1]`);
+  const source = inject(RESTRICTED_UPLOAD_WORKER_SOURCE, '    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(join(h.root, 'moved-nested'))})\n    os.symlink(${py(h.outside)}, ${py(join(h.root, 'nested'))})\n    file = opened(parts[-1]`);
   const result = await runWorker(t, h.root, ['nested', 'file'], source);
   assert.equal(result.code, 0); assert.deepEqual(result.stdout, Buffer.from('nested'));
 });
 
 test('restricted worker caps bytes if the file grows after fstat', async (t) => {
   const h = fixture(t);
-  const source = RESTRICTED_UPLOAD_WORKER_SOURCE.replace('    beneath(file, canonical)', `    with open(${py(join(h.root, 'nested', 'file'))}, 'wb') as growing: growing.truncate(LIMIT + 1)\n    beneath(file, canonical)`);
+  const source = inject(RESTRICTED_UPLOAD_WORKER_SOURCE, '    beneath(file, pinned)', `    with open(${py(join(h.root, 'nested', 'file'))}, 'wb') as growing: growing.truncate(LIMIT + 1)\n    beneath(file, pinned)`);
   const result = await runWorker(t, h.root, ['nested', 'file'], source);
   assert.equal(result.code, 1); assert.equal(result.stderr, 'TOO_LARGE'); assert.equal(result.stdout.length, 0);
 });
@@ -280,7 +289,7 @@ test('restricted worker takes its limit from the request, and caps growth past i
   assert.equal(whole.code, 0); assert.equal(whole.stdout.length, 6 * 1024 * 1024);
   const capped = await runWorker(t, h.root, ['nested', 'file'], RESTRICTED_UPLOAD_WORKER_SOURCE);
   assert.equal(capped.code, 1); assert.equal(capped.stderr, 'TOO_LARGE'); assert.equal(capped.stdout.length, 0);
-  const source = RESTRICTED_UPLOAD_WORKER_SOURCE.replace('    beneath(file, canonical)', `    with open(${py(join(h.root, 'nested', 'file'))}, 'wb') as growing: growing.truncate(LIMIT + 1)\n    beneath(file, canonical)`);
+  const source = inject(RESTRICTED_UPLOAD_WORKER_SOURCE, '    beneath(file, pinned)', `    with open(${py(join(h.root, 'nested', 'file'))}, 'wb') as growing: growing.truncate(LIMIT + 1)\n    beneath(file, pinned)`);
   const grown = await runWorker(t, h.root, ['nested', 'file'], source, limit);
   assert.equal(grown.code, 1); assert.equal(grown.stderr, 'TOO_LARGE'); assert.equal(grown.stdout.length, 0);
   for (const bad of [0, SLACK_MAX_FILE_BYTES + 1, 1.5, '10', true]) {
@@ -291,7 +300,7 @@ test('restricted worker takes its limit from the request, and caps growth past i
 
 test('restricted worker never realpaths a mutable descriptor-path string', async (t) => {
   const h = fixture(t);
-  const source = RESTRICTED_UPLOAD_WORKER_SOURCE.replace('    beneath(file, canonical)', "    os.path.realpath = lambda *args: (_ for _ in ()).throw(RuntimeError('unexpected pathname resolution'))\n    beneath(file, canonical)");
+  const source = inject(RESTRICTED_UPLOAD_WORKER_SOURCE, '    beneath(file, pinned)', "    os.path.realpath = lambda *args: (_ for _ in ()).throw(RuntimeError('unexpected pathname resolution'))\n    beneath(file, pinned)");
   const result = await runWorker(t, h.root, ['nested', 'file'], source);
   assert.equal(result.code, 0); assert.deepEqual(result.stdout, Buffer.from('nested'));
 });
@@ -347,8 +356,8 @@ test('timeout kills helper and close retains pinned FD until child closure then 
 test('a parent returned under root cannot authorize its file FD moved elsewhere', async (t) => {
   const h = fixture(t), marker = join(h.base, 'read-marker'), moved = join(h.outside, 'moved-parent');
   let source = observeReads(RESTRICTED_UPLOAD_WORKER_SOURCE, marker);
-  source = source.replace('    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(moved)})\n    file = opened(parts[-1]`);
-  source = source.replace('    info = os.fstat(file)', `    os.rename(${py(join(moved, 'file'))}, ${py(join(h.outside, 'held-file'))})\n    os.rename(${py(moved)}, ${py(join(h.root, 'nested'))})\n    info = os.fstat(file)`);
+  source = inject(source, '    file = opened(parts[-1]', `    os.rename(${py(join(h.root, 'nested'))}, ${py(moved)})\n    file = opened(parts[-1]`);
+  source = inject(source, '    info = os.fstat(file)', `    os.rename(${py(join(moved, 'file'))}, ${py(join(h.outside, 'held-file'))})\n    os.rename(${py(moved)}, ${py(join(h.root, 'nested'))})\n    info = os.fstat(file)`);
   const result = await runWorker(t, h.root, ['nested', 'file'], source);
   assert.equal(result.code, 1); assert.equal(result.stderr, 'OUTSIDE');
   assert.equal(result.stdout.length, 0); assert.equal(existsSync(marker), false);
@@ -356,15 +365,162 @@ test('a parent returned under root cannot authorize its file FD moved elsewhere'
 
 test('Linux rejects an unlinked opened dentry even with another hardlink', { skip: process.platform !== 'linux' }, async (t) => {
   const h = fixture(t);
-  const source = RESTRICTED_UPLOAD_WORKER_SOURCE.replace('    info = os.fstat(file)', `    os.link(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.root, 'other-link'))})\n    os.unlink(${py(join(h.root, 'nested', 'file'))})\n    info = os.fstat(file)`);
+  const source = inject(RESTRICTED_UPLOAD_WORKER_SOURCE, '    info = os.fstat(file)', `    os.link(${py(join(h.root, 'nested', 'file'))}, ${py(join(h.root, 'other-link'))})\n    os.unlink(${py(join(h.root, 'nested', 'file'))})\n    info = os.fstat(file)`);
   const result = await runWorker(t, h.root, ['nested', 'file'], source);
   assert.equal(result.code, 1); assert.equal(result.stderr, 'OUTSIDE'); assert.equal(result.stdout.length, 0);
 });
 
-test('asynchronous helper startup errors are sanitized and settle on close', async (t) => {
+test('asynchronous helper startup errors are sanitized', async (t) => {
   const h = fixture(t), r = reader(t, h.root), child = fakeChild();
   replaceSpawn(t, () => { queueMicrotask(() => { child.emit('error', new Error('private diagnostic')); child.emit('close', -1); }); return child; });
   await assert.rejects(r.read(join(h.root, 'file')), (error: any) => {
     assert.equal(error.message, 'Could not start restricted upload reader'); return true;
   });
 });
+
+test('restricted read admits a root whose descriptor path the kernel spells differently from its configuration', async (t) => {
+  // A case- or normalization-insensitive volume (macOS) reports a pinned root
+  // and its files under the on-disk spelling, which a valid configured
+  // spelling need not match byte for byte. Simulated here in every Python
+  // program the reader runs: the pin-time probe and the worker.
+  const h = fixture(t), kernel = join(h.base, 'ROOT'), anchor = '    return path\n';
+  const spelling = `${anchor}kernel_fd_path = fd_path\ndef fd_path(fd):\n    path = kernel_fd_path(fd)\n    return ${py(kernel)} + path[len(${py(h.root)}):] if path == ${py(h.root)} or path.startswith(${py(h.root + '/')}) else path\n`;
+  const simulate = (args: string[]) => args.map((arg) => arg.replace(anchor, spelling));
+  const originalSync = childProcess.spawnSync, original = childProcess.spawn;
+  let probes = 0, workers = 0;
+  const mock = t.mock.method(childProcess, 'spawnSync', (command: string, args: string[], opts: any) => {
+    if (opts.stdio) probes++;
+    return (originalSync as any)(command, simulate(args), opts);
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  replaceSpawn(t, (command: string, args: string[], opts: any) => { workers++; return original(command, simulate(args), opts); });
+  const r = reader(t, h.root);
+  assert.equal((r as any).roots[0].kernel, kernel);
+  assert.deepEqual(await r.read(join(h.root, 'nested', 'file')), Buffer.from('nested'));
+  assert.equal(probes, 1); assert.equal(workers, 1);
+});
+
+test('the Python probe passes over an unsupported python3 to a supported one later in the fixed locations', (t) => {
+  const h = fixture(t), probed = reader(t, h.root), python: string = (probed as any).python;
+  const original = childProcess.spawnSync, commands: string[] = [];
+  const mock = t.mock.method(childProcess, 'spawnSync', (command: string, ...rest: any[]) => {
+    commands.push(command);
+    // The first interpreter found is too old: the probe's version check fails.
+    if (commands.length === 1) return { status: 1, stderr: 'RuntimeError: unsupported platform', stdout: '' };
+    return (original as any)(python, ...rest);
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const r = reader(t, h.root);
+  assert.equal((r as any).python, python);
+  assert.ok(commands.length >= 2); assert.notEqual(commands[0], commands[1]);
+});
+
+test('restricted startup refuses a root whose ancestor is searchable but cannot be opened for reading', (t) => {
+  const h = fixture(t), ancestor = join(h.base, 'search-only'), root = join(ancestor, 'reports');
+  mkdirSync(root, { recursive: true }); writeFileSync(join(root, 'file'), 'report');
+  fs.chmodSync(ancestor, 0o311);
+  try {
+    assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [root] }),
+      { message: 'Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots' });
+  } finally { fs.chmodSync(ancestor, 0o755); }
+});
+
+test('a helper spawned without stdio, as on descriptor exhaustion, is refused, and its root released once reader and child have closed', async (t) => {
+  const h = fixture(t), r = reader(t, h.root), child = fakeChild(); let rootFd = -1;
+  // Node's spawn returns early on EMFILE/ENFILE, before it sets the child's
+  // stdio, and then emits 'error' and 'close'.
+  child.stdin = undefined; child.stdout = undefined; child.stderr = undefined;
+  replaceSpawn(t, (_exe, _args, opts) => {
+    rootFd = opts.stdio[3];
+    process.nextTick(() => { child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })); child.emit('close', -24); });
+    return child;
+  });
+  const closed = new Promise((done) => child.once('close', done));
+  await assert.rejects(r.read(join(h.root, 'file')), { message: 'Could not start restricted upload reader' });
+  // The root is released once the reader is closed and the child has closed.
+  r.close(); await closed;
+  assert.throws(() => fstatSync(rootFd), /bad file descriptor|EBADF/);
+});
+
+for (const stall of ['open', 'read'] as const) {
+  test(`an unrestricted ${stall} that does not return is refused when its time is up, and its file closed when it does`, async (t) => {
+    let finish!: () => void, closed = 0, reads = 0;
+    const stalled = new Promise<void>((done) => { finish = done; });
+    const handle = {
+      stat: async () => ({ isFile: () => true, size: 4 }),
+      read: async (_data: Buffer, _offset: number, length: number) => {
+        reads++;
+        if (stall === 'read') await stalled;
+        return { bytesRead: reads === 1 ? Math.min(length, 4) : 0 };
+      },
+      close: async () => { closed++; },
+    };
+    const mock = t.mock.method(fsPromises, 'open', async () => { if (stall === 'open') await stalled; return handle; });
+    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
+    let outcome: unknown = 'pending';
+    const pending = r.read('/mnt/unresponsive/report').then(() => 'resolved', (error: Error) => error.message);
+    void pending.then((value) => { outcome = value; });
+    await new Promise((done) => setImmediate(done));
+    t.mock.timers.tick(5000);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(outcome, 'Upload path read timed out');
+    finish();
+    await new Promise((done) => setImmediate(done));
+    assert.equal(closed, 1); assert.equal(reads, stall === 'read' ? 1 : 0);
+  });
+}
+
+test('a root moved once the walk has found it is refused, not taken as its own expected path', async (t) => {
+  // The worker's walk from / finds the pinned root at its canonical path; a
+  // rename just after it leaves the descriptors matching by inode, so only
+  // a descriptor path recorded when the root was pinned tells them apart.
+  const h = fixture(t), r = reader(t, h.root), moved = join(h.base, 'moved-root');
+  const anchor = "    if not same(os.fstat(current), os.fstat(3)): refuse('ROOT_CHANGED')\n";
+  const original = childProcess.spawn;
+  let injected = 0;
+  replaceSpawn(t, (executable: string, args: string[], opts: any) => {
+    const source = args[3].replace(anchor, `${anchor}    os.rename(${py(h.root)}, ${py(moved)})\n`);
+    if (source !== args[3]) injected++;
+    return original(executable, [...args.slice(0, 3), source], opts);
+  });
+  await assert.rejects(r.read(join(h.root, 'nested', 'file')), { message: 'Configured upload root was replaced or moved' });
+  assert.equal(injected, 1);
+  assert.equal(existsSync(join(moved, 'nested', 'file')), true);
+});
+
+for (const end of ['timer', 'reader close'] as const) {
+  test(`a restricted read is refused at its ${end}, while its killed worker has yet to close, and the root stays pinned until it does`, async (t) => {
+    // A worker in I/O that SIGKILL can't interrupt closes only once that I/O
+    // returns; the caller's answer doesn't wait for it.
+    const h = fixture(t), r = reader(t, h.root), child = fakeChild(); let rootFd = -1;
+    replaceSpawn(t, (_exe: string, _args: string[], opts: any) => { rootFd = opts.stdio[3]; return child; });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let outcome: unknown = 'pending';
+    void r.read(join(h.root, 'file')).then(() => 'resolved', (error: Error) => error.message).then((value) => { outcome = value; });
+    if (end === 'timer') t.mock.timers.tick(5000); else r.close();
+    await new Promise((done) => setImmediate(done));
+    assert.equal(child.kills, 1);
+    assert.equal(outcome, end === 'timer' ? 'Restricted upload read timed out' : 'Path upload reader is closed');
+    r.close();
+    assert.equal(fstatSync(rootFd).isDirectory(), true);
+    child.emit('close', null);
+    assert.throws(() => fstatSync(rootFd), /bad file descriptor|EBADF/);
+  });
+}
+
+for (const [name, stdout] of [['empty', ''], ['malformed', 'not json'], ['relative', '"python3"'], ['non-string', '3']] as const) {
+  test(`a python3 whose probe exits cleanly with ${name} output is passed over, not fatal`, (t) => {
+    const h = fixture(t), python: string = (reader(t, h.root) as any).python;
+    const original = childProcess.spawnSync, commands: string[] = [];
+    const mock = t.mock.method(childProcess, 'spawnSync', (command: string, ...rest: any[]) => {
+      commands.push(command);
+      if (commands.length === 1) return { status: 0, stderr: '', stdout };
+      return (original as any)(python, ...rest);
+    });
+    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    assert.equal((reader(t, h.root) as any).python, python);
+    assert.notEqual(commands[0], commands[1]);
+  });
+}

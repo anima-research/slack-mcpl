@@ -1,7 +1,7 @@
 import { constants, openSync, closeSync, fstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from './content.js';
 
 type PathUploadMode = { mode: 'restricted'; directories: string[] } | { mode: 'unrestricted' };
@@ -60,7 +60,8 @@ const REQUEST_LIMIT = 64 * 1024;
  *  past the size fstat gave. */
 const GROWTH_CHUNK = 64 * 1024;
 const STDERR_LIMIT = 1024;
-const WORKER_TIMEOUT_MS = 5000;
+/** How long a path read has in either mode, and each Python probe at startup. */
+const READ_TIMEOUT_MS = 5000;
 const PYTHON_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
 const WORKER_ERRORS: Record<string, string> = {
   INVALID: 'Invalid restricted upload path',
@@ -114,17 +115,17 @@ def opened(path, flags, parent=None):
     fd = os.open(path, flags, dir_fd=parent)
     fds.add(fd)
     return fd
-def beneath(file, canonical):
-    if fd_path(3) != canonical: refuse('ROOT_CHANGED')
+def beneath(file, pinned):
+    if fd_path(3) != pinned: refuse('ROOT_CHANGED')
     actual = fd_path(file)
-    if actual == canonical or os.path.commonpath((canonical, actual)) != canonical: refuse('OUTSIDE')
+    if actual == pinned or os.path.commonpath((pinned, actual)) != pinned: refuse('OUTSIDE')
 try:
     raw = sys.stdin.buffer.read(REQUEST_LIMIT + 1)
     if len(raw) > REQUEST_LIMIT: refuse('INVALID')
     request = json.loads(raw)
-    canonical, parts, LIMIT = request['root'], request['parts'], request['limit']
+    canonical, pinned, parts, LIMIT = request['root'], request['pinned'], request['parts'], request['limit']
     if type(LIMIT) is not int or LIMIT < 1 or LIMIT > MAX_LIMIT: refuse('INVALID')
-    if not isinstance(canonical, str) or not canonical.startswith('/') or '\0' in canonical:
+    if not all(isinstance(path, str) and path.startswith('/') and '\0' not in path for path in (canonical, pinned)):
         refuse('INVALID')
     root_parts = [part for part in canonical.split('/') if part]
     if not all(valid(part) for part in root_parts) or not isinstance(parts, list) or not parts or not all(valid(part) for part in parts):
@@ -133,13 +134,18 @@ try:
     for part in root_parts:
         current = opened(part, DIR_FLAGS, current)
     if not same(os.fstat(current), os.fstat(3)): refuse('ROOT_CHANGED')
+    # pinned is the root's descriptor path as the kernel spelled it when the
+    # root was pinned, not as it is now: a root moved after the walk above
+    # still matches it by inode, but no longer by descriptor path. The kernel's
+    # spelling, not the configured one, since a case- or normalization-
+    # insensitive volume (macOS) reports the on-disk name.
     for part in parts[:-1]:
         current = opened(part, DIR_FLAGS, current)
     file = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, current)
     info = os.fstat(file)
     if not stat.S_ISREG(info.st_mode): refuse('NOT_REGULAR')
     if info.st_size > LIMIT: refuse('TOO_LARGE')
-    beneath(file, canonical)
+    beneath(file, pinned)
     # First byte read happens only after the actual opened FD is admitted.
     chunks, size = [], 0
     while size <= LIMIT:
@@ -148,7 +154,7 @@ try:
         chunks.append(chunk)
         size += len(chunk)
     if size > LIMIT: refuse('TOO_LARGE')
-    beneath(file, canonical)
+    beneath(file, pinned)
     # Never emit partial data before both descriptor-path checks succeed.
     sys.stdout.buffer.write(b''.join(chunks))
     sys.stdout.buffer.flush()
@@ -163,7 +169,55 @@ finally:
         except OSError: pass
 `;
 
-interface Root { alias: string; canonical: string; fd: number }
+/** `kernel` is the root's descriptor path as the kernel spelled it at pin
+ *  time; each read's worker checks the root and file against it. */
+interface Root { alias: string; canonical: string; kernel: string; fd: number }
+
+/** Once, when a root is pinned: walk from / along its canonical path without
+ *  following symlinks, check that the walk finds the pinned directory (fd 3),
+ *  then print that directory's descriptor path. */
+const ROOT_PROBE = PYTHON_COMMON + String.raw`
+canonical = json.loads(sys.stdin.read())
+parts = [part for part in canonical.split('/') if part]
+if not canonical.startswith('/') or not all(valid(part) for part in parts): raise RuntimeError('invalid root')
+current = os.open('/', DIR_FLAGS)
+try:
+    for part in parts:
+        parent, current = current, os.open(part, DIR_FLAGS, dir_fd=current)
+        os.close(parent)
+    if not same(os.fstat(current), os.fstat(3)): raise RuntimeError('root changed')
+finally:
+    os.close(current)
+print(json.dumps(fd_path(3)))
+`;
+
+/** A JSON string the probe printed that is an absolute path without NUL. */
+function probedPath(stdout: string): string | undefined {
+  let value: unknown;
+  try { value = JSON.parse(stdout); } catch { return undefined; }
+  return typeof value === 'string' && isAbsolute(value) && !value.includes('\0') ? value : undefined;
+}
+
+/** The interpreter `command` runs, when it is a supported Python with
+ *  descriptor-path support; -I -S prevents startup/import injection. */
+function probePython(command: string): string | undefined {
+  const probe = spawnSync(command, ['-I', '-S', '-c', PYTHON_COMMON + "\nfd = os.open('/', DIR_FLAGS)\ntry:\n    assert fd_path(fd) == '/'\n    print(json.dumps(sys.executable))\nfinally:\n    os.close(fd)\n"], {
+    cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, encoding: 'utf8', maxBuffer: 4096, timeout: READ_TIMEOUT_MS,
+  });
+  if (probe.error || probe.status !== 0 || probe.stderr) return undefined;
+  return probedPath(probe.stdout);
+}
+
+/** The pinned root's descriptor path, as ROOT_PROBE reads it. */
+function kernelRootPath(python: string, canonical: string, fd: number): string {
+  const probe = spawnSync(python, ['-I', '-S', '-c', ROOT_PROBE], {
+    cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, encoding: 'utf8', maxBuffer: REQUEST_LIMIT, timeout: READ_TIMEOUT_MS,
+    input: JSON.stringify(canonical), stdio: ['pipe', 'pipe', 'pipe', fd],
+  });
+  const path = probe.error || probe.status !== 0 || probe.stderr ? undefined : probedPath(probe.stdout);
+  if (path === undefined) throw new Error('Could not read the pinned root\'s descriptor path');
+  return path;
+}
 
 export class PathUploadReader {
   readonly policy: PathUploadPolicy;
@@ -180,21 +234,28 @@ export class PathUploadReader {
     }
     try {
       if (this.policy.mode === 'restricted') {
-        // PATH contains fixed operator install locations, never cwd or user
-        // environment values. -I -S prevents Python startup/import injection.
-        const probe = spawnSync('python3', ['-I', '-S', '-c', PYTHON_COMMON + "\nfd = os.open('/', DIR_FLAGS)\ntry:\n    assert fd_path(fd) == '/'\n    print(json.dumps(sys.executable))\nfinally:\n    os.close(fd)\n"], {
-          cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, encoding: 'utf8', maxBuffer: 4096, timeout: WORKER_TIMEOUT_MS,
-        });
-        if (probe.error || probe.status !== 0 || probe.stderr) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
-        const executable: unknown = JSON.parse(probe.stdout);
-        if (typeof executable !== 'string' || !isAbsolute(executable) || executable.includes('\0')) throw new Error('Invalid Python executable');
-        this.python = executable;
+        // Each fixed operator install location in turn, never cwd or user
+        // environment values, until a python3 passes the probe: one too old
+        // earlier on the list doesn't hide a supported one later.
+        for (const dir of PYTHON_PATH.split(':')) {
+          this.python = probePython(`${dir}/python3`);
+          if (this.python) break;
+        }
+        if (!this.python) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
         for (const directory of this.policy.directories) {
           const alias = resolve(directory);
           const canonical = realpathSync(alias);
+          // The worker opens every directory from / down to the root for
+          // reading, so each must open that way, not only be searchable.
+          for (let ancestor = dirname(canonical); ; ancestor = dirname(ancestor)) {
+            closeSync(openSync(ancestor, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
+            if (ancestor === '/') break;
+          }
           const fd = openSync(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-          this.roots.push({ alias, canonical, fd });
+          const root = { alias, canonical, kernel: '', fd };
+          this.roots.push(root);
           if (!fstatSync(fd).isDirectory()) throw new Error('Upload root must be a directory');
+          root.kernel = kernelRootPath(this.python, canonical, fd);
         }
       }
     } catch {
@@ -219,7 +280,8 @@ export class PathUploadReader {
     return this.readRestricted(match.root, match.suffix.split(sep));
   }
 
-  /** Cancel pending restricted reads, then release every pinned root FD. */
+  /** Refuse pending restricted reads and kill their workers; release every
+   *  pinned root FD once no worker is left. */
   close(): void {
     this.closed = true;
     for (const cancel of this.children.values()) cancel();
@@ -235,50 +297,72 @@ export class PathUploadReader {
 
   private readRestricted(root: Root, parts: string[]): Promise<Buffer> {
     const limit = this.policy.maxBytes;
-    const input = JSON.stringify({ root: root.canonical, parts, limit });
+    const input = JSON.stringify({ root: root.canonical, pinned: root.kernel, parts, limit });
     if (Buffer.byteLength(input) > REQUEST_LIMIT) return Promise.reject(new Error('Upload path is too long'));
     return new Promise((resolveRead, reject) => {
       const child = spawn(this.python!, ['-I', '-S', '-c', RESTRICTED_UPLOAD_WORKER_SOURCE], {
         cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, stdio: ['pipe', 'pipe', 'pipe', root.fd],
       });
-      const chunks: Buffer[] = []; let size = 0, stderr = '', stderrSize = 0;
-      let failure: Error | undefined;
-      const fail = (message: string) => { failure ??= new Error(message); child.kill('SIGKILL'); };
-      this.children.set(child, () => fail('Path upload reader is closed'));
-      const timeout = setTimeout(() => fail('Restricted upload read timed out'), WORKER_TIMEOUT_MS);
-      child.stdout!.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > limit) { chunks.length = 0; failure ??= tooLarge(limit); child.kill('SIGKILL'); }
-        else if (!failure) chunks.push(chunk);
-      });
-      child.stderr!.on('data', (chunk: Buffer) => {
-        stderrSize += chunk.length;
-        if (stderrSize > STDERR_LIMIT) fail('Restricted upload reader failed');
-        else stderr += chunk.toString('utf8');
-      });
-      child.on('error', () => { failure ??= new Error('Could not start restricted upload reader'); });
-      child.stdin!.on('error', () => fail('Could not send restricted upload request'));
+      const chunks: Buffer[] = []; let size = 0, stderr = '', stderrSize = 0, settled = false;
+      // The caller's answer comes at the first failure, the timer, or the
+      // worker's clean exit, whichever is first. A worker killed in I/O that
+      // SIGKILL can't interrupt exits only once that I/O returns: it stays in
+      // children until it closes, and the reader's roots stay open until then.
+      const settle = (answer: () => void) => { if (!settled) { settled = true; clearTimeout(timeout); answer(); } };
+      const fail = (error: Error) => { settle(() => reject(error)); child.kill('SIGKILL'); };
+      const timeout = setTimeout(() => fail(new Error('Restricted upload read timed out')), READ_TIMEOUT_MS);
+      this.children.set(child, () => fail(new Error('Path upload reader is closed')));
+      // Attached first: on EMFILE or ENFILE, spawn returns before it sets the
+      // child's stdio, then emits 'error' and 'close'.
+      child.on('error', () => fail(new Error('Could not start restricted upload reader')));
       child.on('close', (code) => {
-        clearTimeout(timeout);
         this.children.delete(child);
         this.releaseRoots();
-        if (failure) reject(failure);
-        else if (code !== 0 || stderrSize !== 0) {
-          reject(stderr === 'TOO_LARGE' ? tooLarge(limit)
-            : new Error(Object.hasOwn(WORKER_ERRORS, stderr) ? WORKER_ERRORS[stderr] : 'Restricted upload reader failed'));
+        if (code !== 0 || stderrSize !== 0) {
+          settle(() => reject(stderr === 'TOO_LARGE' ? tooLarge(limit)
+            : new Error(Object.hasOwn(WORKER_ERRORS, stderr) ? WORKER_ERRORS[stderr] : 'Restricted upload reader failed')));
         }
-        else resolveRead(Buffer.concat(chunks, size));
+        else settle(() => resolveRead(Buffer.concat(chunks, size)));
       });
-      child.stdin!.end(input);
+      if (!child.stdin || !child.stdout || !child.stderr) {
+        fail(new Error('Could not start restricted upload reader'));
+        return;
+      }
+      child.stdout.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > limit) { chunks.length = 0; fail(tooLarge(limit)); }
+        else if (!settled) chunks.push(chunk);
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrSize += chunk.length;
+        if (stderrSize > STDERR_LIMIT) fail(new Error('Restricted upload reader failed'));
+        else stderr += chunk.toString('utf8');
+      });
+      child.stdin.on('error', () => fail(new Error('Could not send restricted upload request')));
+      child.stdin.end(input);
     });
   }
 
-  private async readUnrestricted(path: string): Promise<Buffer> {
+  /** Node can't cancel file I/O once started, as on an unresponsive network
+   *  filesystem: a read past its time is refused then, and abandoned, its
+   *  file closed when its I/O returns. */
+  private readUnrestricted(path: string): Promise<Buffer> {
+    let late = false;
+    return new Promise((resolveRead, reject) => {
+      const timeout = setTimeout(() => { late = true; reject(new Error('Upload path read timed out')); }, READ_TIMEOUT_MS);
+      this.readUnrestrictedFile(path, () => late).then(resolveRead, reject).finally(() => clearTimeout(timeout));
+    });
+  }
+
+  private async readUnrestrictedFile(path: string, late: () => boolean): Promise<Buffer> {
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
       throw new Error('Upload path is unreadable');
     });
+    const abandoned = () => new Error('Upload path read timed out');
     try {
+      if (late()) throw abandoned();
       const stat = await file.stat();
+      if (late()) throw abandoned();
       if (!stat.isFile()) throw new Error('Upload path must name a regular file');
       const limit = this.policy.maxBytes;
       if (stat.size > limit) throw tooLarge(limit);
@@ -288,6 +372,7 @@ export class PathUploadReader {
       let buffer = Buffer.alloc(stat.size + 1), filled = 0, size = 0;
       for (;;) {
         const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, null);
+        if (late()) throw abandoned();
         if (bytesRead === 0) break;
         filled += bytesRead; size += bytesRead;
         if (size > limit) throw tooLarge(limit);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, fstatSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, fstatSync, realpathSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -60,7 +60,11 @@ test('startup checks existing directory roots and releases all probe descriptors
   const result = start(JSON.stringify({ mode: 'restricted', directories: [root], maxBytes: 12 }));
   assert.ok('settings' in result);
   assert.deepEqual(result.settings.pathUploads, { mode: 'restricted', directories: [root], maxBytes: 12 });
-  assert.equal(opened.length, 3);
+  // Each pinned root, and the directories above it that startup opens as the
+  // worker will: twice for the first run (root, then the file's ancestors),
+  // once for each later one.
+  const ancestors = realpathSync(root).split('/').length - 1;
+  assert.equal(opened.length, 3 + 4 * ancestors);
   for (const fd of opened) assert.throws(() => fstatSync(fd), /EBADF/);
 });
 
@@ -72,7 +76,8 @@ test('startup refuses missing Python/capability without leaking diagnostics; unr
   const result = start('{"mode":"unrestricted","maxBytes":1}');
   assert.ok('settings' in result);
   assert.deepEqual(result.settings.pathUploads, { mode: 'unrestricted', maxBytes: 1 });
-  assert.equal(mock.mock.callCount(), 1);
+  // One probe for each fixed install location, none for unrestricted mode.
+  assert.equal(mock.mock.callCount(), 4);
 });
 
 test('startup refuses both enabled modes on Windows without affecting inline-only', t => {

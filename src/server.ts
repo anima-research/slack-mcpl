@@ -863,12 +863,6 @@ export class SlackMcplServer {
             throw refuse(`${k} holds a lone UTF-16 surrogate, which UTF-8 can't encode: ${remedy}`);
           }
         };
-        if (given('path') && !this.pathReader) {
-          throw refuse(
-            "this host doesn't take file paths, so upload_file can't read path. Pass the " +
-              "file's bytes as content or contentBase64 instead.",
-          );
-        }
         // The optional arguments, checked before anything is read or sent.
         const extras = () => {
           const comment = optional('comment');
@@ -880,7 +874,10 @@ export class SlackMcplServer {
         let filename: string;
         let data: Buffer;
         let rest: ReturnType<typeof extras>;
-        if (given('path')) {
+        // Without a path policy, path isn't in the schema, and an argument
+        // given as path is left unread, as before path uploads existed.
+        const reader = this.pathReader;
+        if (reader && given('path')) {
           if (['path', 'content', 'contentBase64'].filter(given).length !== 1) {
             throw refuse('pass exactly one of path, content or contentBase64');
           }
@@ -893,7 +890,7 @@ export class SlackMcplServer {
           // again before its first step, so the file's bytes go to Slack the
           // same way inline bytes do.
           await this.slack.requireUploadDestination(channelId);
-          try { data = await this.pathReader!.read(path); }
+          try { data = await reader.read(path); }
           catch (err) { throw refuse((err as Error).message); }
           if (data.byteLength === 0) throw refuse('path names an empty file: give a file with at least one byte');
         } else {

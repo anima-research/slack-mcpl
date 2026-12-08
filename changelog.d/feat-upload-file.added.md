@@ -1,15 +1,17 @@
 - New tool `upload_file`: posts a file to a channel or DM, optionally into a
-  thread (`messageId`) and with a comment. Supply a required `filename` and
+  thread (`messageId`) and with a comment. Supply a `filename` and
   exactly one of `content` (UTF-8 text) or `contentBase64` (canonical RFC
   4648 base64, padded where required, without whitespace or a data-URI
   prefix, on one line). Empty content, and text holding a lone UTF-16
   surrogate, are refused, and so is an optional argument that isn't a string;
   JSON null counts as not given, and so does an empty optional argument.
   This server caps inline content at 5 MiB (5,242,880 bytes after encoding
-  or decoding); it does not accept filesystem paths. The same write rules
+  or decoding). It reads no filesystem path unless the operator enables
+  path uploads, which may give `path` instead (see that entry). The same write rules
   as `send_message` apply
   (`SLACK_SEND_CHANNELS`, `SLACK_DISABLE_DMS`), the tool is in the
-  `slack.messaging` feature set and classed `comms`, and rollback attempts
+  `slack.messaging` feature set and classed `comms` (with `files` when path
+  uploads are enabled), and rollback attempts
   to delete uploads made after the checkpoint, with `files.delete` and the
   same write rules, and the message that shared the file, which holds the
   comment, when Slack's answer names it; when it doesn't, the rollback's

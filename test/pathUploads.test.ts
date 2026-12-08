@@ -51,18 +51,27 @@ async function fixture(t: {after(fn: () => unknown): void}, mode?: 'restricted' 
       arguments: {channelId: 'CDEST', ...args}}) as Promise<any>};
 }
 
-test('inline-only default retains schema/classes and refuses direct hidden path arguments', async t => {
+test('inline-only default retains schema/classes and, as upstream main does, takes no notice of a path argument', async t => {
   const h = await fixture(t);
   const {tools} = await h.host.sendRequest('tools/list', {}) as any;
   const upload = tools.find((tool: any) => tool.name === 'upload_file');
   assert.equal(upload.inputSchema.properties.path, undefined);
   assert.deepEqual(upload.inputSchema.required, ['channelId', 'filename']);
   assert.deepEqual(upload._meta['mcpl/class'], ['comms']);
+  // The inline schema doesn't forbid other properties, and main's handler
+  // never reads path: the inline bytes go, whatever path holds.
+  for (const path of [h.path, 42]) {
+    const result = await h.call({filename: 'inline.txt', content: 'inline', path});
+    assert.equal(result.isError, undefined);
+  }
+  assert.deepEqual(h.uploads.map((upload: any) => upload.file.toString()), ['inline', 'inline']);
+  // Without inline content the call fails as it does on main, for its missing
+  // filename, and nothing is read or started.
   const refused = await h.call({path: h.path});
   assert.equal(refused.isError, true);
-  assert.match(refused.content[0].text, /doesn't take file paths/);
-  assert.equal(h.started.length, 0);
-  assert.equal((await h.call({filename: 'inline.txt', content: 'inline'})).isError, undefined);
+  assert.match(refused.content[0].text, /filename/);
+  assert.doesNotMatch(refused.content[0].text, /synthetic report/);
+  assert.equal(h.started.length, 2);
 });
 
 for (const mode of ['restricted', 'unrestricted'] as const) {
@@ -125,8 +134,14 @@ test('destination is revalidated after the file read before upload effects', asy
   const h = await fixture(t, 'unrestricted', {sendChannels});
   const reader = (h.server as any).pathReader;
   const read = reader.read.bind(reader);
-  t.mock.method(reader, 'read', async (path: string) => {const data = await read(path); sendChannels[0] = 'COTHER'; return data;});
-  assert.equal((await h.call({path: h.path})).isError, true);
+  let reads = 0;
+  t.mock.method(reader, 'read', async (path: string) => {reads++; const data = await read(path); sendChannels[0] = 'COTHER'; return data;});
+  const result = await h.call({path: h.path});
+  // The first check passed and the file was read; the refusal is the second
+  // check's, against the list as it is after the read.
+  assert.equal(result.isError, true);
+  assert.equal(reads, 1);
+  assert.match(result.content[0].text, /^Nothing was uploaded: this bot may write only to COTHER, and CDEST isn't one of them/);
   assert.equal(h.started.length, 0);
 });
 

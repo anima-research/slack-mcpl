@@ -111,10 +111,10 @@ one of `content` (UTF-8 text) or `contentBase64` (canonical RFC 4648 base64,
 with padding where required, and no whitespace or data-URI prefix). The
 content must be nonempty. This server limits inline content to 5 MiB
 (5,242,880 bytes), measured after UTF-8 encoding or base64 decoding; this is
-the server's inline limit, not Slack's file-size limit. The tool accepts
-inline content only. An agent writes the whole file out as the tool's
-arguments, so the content goes through the model's own output, and
-`contentBase64` suits small binary files. Operators can separately enable the
+the server's inline limit, not Slack's file-size limit. Unless the operator
+enables path uploads (below), the tool accepts inline content only. An agent
+writes the whole file out as the tool's arguments, so the content goes through
+the model's own output, and `contentBase64` suits small binary files. Operators can separately enable the
 path modes below, whose bytes never pass through the model.
 
 Optional `messageId` selects the thread root (the message's `thread=` value,
@@ -122,7 +122,7 @@ or its `id=` when it has no `thread=`; in `fetch_history` and `fetch_thread`
 results, its `rootTs`). `title` names the
 file in Slack (defaulting to `filename`), and `comment` adds an initial
 comment. An optional argument given as JSON null or an empty string counts as
-not given. `SLACK_SEND_CHANNELS` and `SLACK_DISABLE_DMS` apply to uploads just
+not given, except an empty `filename` with a `path` (see Optional path uploads). `SLACK_SEND_CHANNELS` and `SLACK_DISABLE_DMS` apply to uploads just
 as they do to message sends.
 
 An upload runs in Slack's three steps: `files.getUploadURLExternal` gives an
@@ -204,9 +204,16 @@ the path. The tool's description states both limits. The whole file is held in
 memory during upload, potentially in multiple copies in Node and the Python
 worker. Budget memory accordingly for each concurrent upload; `maxBytes` is a
 per-file byte cap, not a total process-memory or concurrency limit.
-Each upload still runs under the call's time (25 s, and 10 s for the POST of the
-bytes), and restricted mode's reader has 5 s to read the file, so how large a
-file can go in practice also depends on the disk and the link to Slack.
+An upload's Slack requests, among them the POST of the bytes with its 10 s
+timeout, still go out only while their timeouts fit within 25 s of the call's
+arrival. The local read
+comes after the destination checks and uses part of that time. In either mode,
+a read not finished 5 s after it started is refused, and nothing is uploaded.
+Node can't cancel file I/O it has started, and SIGKILL doesn't end a restricted
+worker until its I/O returns, so a refused read's I/O may still be running: its
+file is closed when that I/O returns, and a restricted reader keeps its roots
+open until its worker has exited. How large a file can go in practice also
+depends on the disk and the link to Slack.
 
 For an embedded server, the corresponding `SlackMcplServer` option is
 `pathUploads: {mode: 'restricted', directories: ['/srv/reports']}` or
@@ -218,9 +225,14 @@ empty `filename` is refused, not defaulted. Inline content still needs an explic
 `filename`. The tool is advertised as both `comms` and `files` when
 path access is enabled, and remains `comms` when inline-only.
 
-In **restricted** mode, configured roots must be existing absolute directories.
+In **restricted** mode, configured roots must be existing absolute directories,
+and the connector account must be able to open each root and every directory
+above it for reading, not only search it; startup refuses a root that fails this.
 The connector canonicalizes them and pins directory descriptors at startup; a
-configured root may itself be an alias to its canonical directory. This mode
+configured root may itself be an alias to its canonical directory. When it pins
+a root, it walks the canonical path from `/` without following symlinks, checks
+that the walk reaches the pinned directory, and records that directory's
+descriptor path as the kernel reports it. This mode
 requires **Python 3.9 or newer** and supported descriptor-path facilities on
 Linux or macOS. A static Python standard-library worker runs with `-I -S` in a
 clean environment, without a shell or connector credentials. It opens each
@@ -228,8 +240,10 @@ component relative to a directory descriptor with `O_NOFOLLOW`. All symlinks
 below a configured root are refused, including ones that point back inside it.
 The parent connector never changes its working directory.
 
-The worker checks the actual final file descriptor's path against the pinned
-root at admission, before reading, and again before returning any bytes. It uses
+The worker checks the pinned root's and the actual final file descriptor's
+paths against the path recorded when the root was pinned: once before reading,
+and again before returning any bytes. A root found at another path at either
+check is refused. It uses
 Linux `/proc` descriptor paths or macOS `F_GETPATH`; directory names or a cwd
 ancestry check alone do not establish the final file's containment. No content
 is returned unless the checks pass. Missing Python, unsupported platform/path
@@ -244,7 +258,10 @@ in its environment. Enable unrestricted mode only where the agent is already
 trusted with those credentials. Both modes refuse non-regular files, use a
 nonblocking open so a FIFO cannot wait for a writer, and enforce the policy's
 limit (5 MiB unless `maxBytes` says otherwise) on the opened descriptor,
-including a bounded read if the file grows.
+including a bounded read if the file grows. The file is opened before its type
+is checked: opening a device node the connector account may open can have
+effects of its own before the refusal, which the nonblocking open doesn't
+prevent for every device.
 Only the resulting bytes go to Slack, through the same three upload steps as
 inline content (`files.getUploadURLExternal`, a POST of the bytes to the URL it
 gives, `files.completeUploadExternal`); Slack never sees the path. Inline-only
