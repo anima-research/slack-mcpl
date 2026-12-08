@@ -540,3 +540,31 @@ for (const disabled of ['fetch_history', 'fetch_thread', 'reply_message']) {
     }
   });
 }
+
+// Read bounds and user IDs come from read results too: each enabled reader stays named.
+for (const disabled of ['fetch_history', 'fetch_thread']) {
+  const reader = disabled === 'fetch_history' ? 'fetch_thread' : 'fetch_history';
+  const enabled = (name: string) => name !== disabled && name !== 'find_user';
+  test(`bound and author ID guidance keeps ${reader} when ${disabled} is disabled`, async t => {
+    const h = connectHost(new SlackMcplServer(fakeSlack().slack, { disabledTools: [disabled, 'find_user'] }));
+    t.after(() => h.close());
+    await initialize(h, false);
+    const texts: string[] = [];
+    for (const bound of ['oldest', 'latest']) {
+      texts.push(await call(h.host, reader, { channelId: 'C1', ...(reader === 'fetch_thread' ? { threadTs: '100.1' } : {}), [bound]: 'bad' }));
+      texts.push(explainSlackError(
+        { code: 'slack_webapi_platform_error', data: { error: `invalid_ts_${bound}` } },
+        { tool: reader, args: { channelId: 'C1', threadTs: '100.1', [bound]: 'bad' }, toolEnabled: enabled },
+      )!);
+    }
+    texts.push(await call(h.host, 'send_dm', { content: 'hi' }));
+    texts.push(explainSlackError(
+      { code: 'slack_webapi_platform_error', data: { error: 'user_not_found' } },
+      { tool: 'send_dm', args: { userId: 'U9', content: 'hi' }, toolEnabled: enabled },
+    )!);
+    for (const text of texts) {
+      assert.ok(text.includes(reader), `missing ${reader}: ${text}`);
+      assert.ok(!text.includes(disabled) && !text.includes('find_user'), text);
+    }
+  });
+}

@@ -52,16 +52,26 @@ export const CHANNEL_IDS = "Take it from the message's channelId=, or list_chann
 export const PARENT_IDS =
   "Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in " +
   'fetch_history or fetch_thread results';
+/** The read tools still enabled, whose results show messages' ids and authorIds. */
+export function enabledReaders(enabled: (name: string) => boolean): string[] {
+  return ['fetch_history', 'fetch_thread'].filter(enabled);
+}
 /** The id sources guidance falls back to when the operator disabled a tool its
  *  usual text names: each read tool still enabled, on its own, so disabling one
  *  leaves the other named. A thread parent's id is a message's rootTs in
  *  either read's results; any message's id is in fetch_history's results, and
  *  a reply's in fetch_thread's. Empty when both are disabled. */
 export function readerIdSources(enabled: (name: string) => boolean, parent: boolean): string {
-  const readers = ['fetch_history', 'fetch_thread'].filter(enabled);
+  const readers = enabledReaders(enabled);
   if (parent) return readers.length ? `, or a message's rootTs in ${readers.join(' or ')} results` : '';
   const sources = readers.map(name => name === 'fetch_history' ? "fetch_history's ids" : "fetch_thread's ids for a thread's replies");
   return sources.length ? `, or take it from ${sources.join(' or ')}` : '';
+}
+/** Where a user's id comes from besides a mention, for guidance that can't
+ *  name find_user: a message's authorId in each enabled read's results. */
+export function authorIdSource(enabled: (name: string) => boolean): string {
+  const readers = enabledReaders(enabled);
+  return readers.length ? ` Or copy a message's authorId from ${readers.join(' or ')} results.` : '';
 }
 /** What an answer this server can't read means for calling again. */
 const UNREADABLE = "Calling again may work; if it fails the same way, this server can't read Slack's answer for this range.";
@@ -156,7 +166,7 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
     limits[name as keyof typeof READ_LIMITS] = value;
   }
   const bound = toolHint("Take one from fetch_history's ids, or from a message's id=.", toolEnabled,
-    "Take one from a message's own id=.");
+    `Take one from a message's own id=${readerIdSources(toolEnabled, false)}.`);
   const oldest = args.oldest === undefined ? undefined : timestamp(args.oldest, 'oldest', bound);
   const latest = args.latest === undefined ? undefined : timestamp(args.latest, 'latest', bound);
   if (oldest && latest && compareTs(oldest, latest) >= 0) throw refused('oldest must precede latest.');

@@ -73,7 +73,7 @@ import { McplRpcError, capabilityDenied } from './errors.js';
 import { toolHint } from './tool-guidance.js';
 import { explainSlackError, isTransientSlackFailure } from './slack-errors.js';
 import { channelShown, mimeShown, nameShown, quotedLabel, senderText, toolResultJson, urlShown } from './framing.js';
-import { CHANNEL_IDS, NOTHING_RETURNED, PARENT_IDS, readerIdSources, refuseUnknownArguments } from './history-read.js';
+import { CHANNEL_IDS, NOTHING_RETURNED, PARENT_IDS, authorIdSource, readerIdSources, refuseUnknownArguments } from './history-read.js';
 import {
   fetchAttachmentBytes,
   parseSlackAttachmentUrl,
@@ -359,7 +359,7 @@ export class SlackMcplServer {
     private slack: SlackAdapter,
     private opts: { subscribeMemberChannels?: boolean; disabledTools?: readonly string[] } = {},
   ) {
-    validateDisabledTools(opts.disabledTools ?? []);
+    validateDisabledTools(opts.disabledTools ?? [], 'disabledTools');
     // Caller-owned options must not change the operator policy after startup.
     this.opts = { ...opts, disabledTools: [...(opts.disabledTools ?? [])] };
     this.slack.toolEnabled = this.toolEnabled;
@@ -1160,7 +1160,7 @@ export class SlackMcplServer {
 
   private argumentSource(tool: string, key: keyof typeof ARGUMENT_SOURCES): string {
     if (key === 'channelId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy channelId= from an incoming message.');
-    if (key === 'userId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy a uid: from a mention.' + toolHint(" Or copy a message\'s authorId from fetch_history results.", this.toolEnabled));
+    if (key === 'userId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy a uid: from a mention.' + authorIdSource(this.toolEnabled));
     // reply_message's messageId names a thread parent; the other tools' names the message itself.
     if (key === 'messageId') {
       const readers = readerIdSources(this.toolEnabled, tool === 'reply_message');

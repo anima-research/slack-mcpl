@@ -38,3 +38,22 @@ for (const kind of cases) test(`unset-policy send_dm ${kind} matches main byte f
   });
   assert.equal(JSON.stringify(result), JSON.stringify(main[kind]));
 });
+
+// The opened DM's id is known, so without list_channels fetch_history can still check it.
+for (const disabled of ['list_channels', 'fetch_history']) test(`unset-policy uncertain send_dm with ${disabled} disabled names only enabled checks`, async t => {
+  const web = {
+    conversations: { open: async () => ({ channel: { id: 'D1' } }) },
+    chat: { postMessage: async () => { throw Object.assign(new Error('client timeout'), { code: 'slack_webapi_request_error' }); } },
+  };
+  const socket = { on() {}, async start() {}, async disconnect() {} };
+  const adapter = new SlackAdapter(web as unknown as SlackWebLike, socket, 'UBOT', 'acme');
+  t.after(() => adapter.stop());
+  const h = connectHost(new SlackMcplServer(adapter, { disabledTools: [disabled] }));
+  t.after(() => h.close());
+  await initialize(h, false);
+  const result = await h.host.sendRequest('tools/call', { name: 'send_dm', arguments: { userId: 'U1', content: 'hi' } }) as { content: { text: string }[] };
+  const text = result.content[0].text;
+  assert.ok(!text.includes(disabled), text);
+  if (disabled === 'list_channels') assert.match(text, /Check fetch_history for DM D1 before posting again, so it isn't posted twice\./);
+  else assert.match(text, /Check the conversation in Slack \(ask someone with access\)/);
+});

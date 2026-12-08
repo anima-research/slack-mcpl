@@ -464,8 +464,8 @@ It keeps a contiguous newest window. Messages that exceed the remaining byte
 budget (even if they fit the full budget on their own) get an in-position
 placeholder with timestamp, ID, author and framed byte size saying the message
 was omitted. If even a placeholder cannot fit, one leading line counts the older
-messages not shown. When history access is granted, markers suggest
-`try fetch_history`; the summary includes `latest=<oldest shown ID>` when a row
+messages not shown. When history access is granted and `fetch_history` is not
+disabled, markers suggest `try fetch_history`; the summary includes `latest=<oldest shown ID>` when a row
 is shown (otherwise use the triggering message's ID from the location header).
 These are recovery hints, not guarantees: history tools have their own result
 limits. Placeholders, this summary, any page-limit note and framing all count against the byte budget,

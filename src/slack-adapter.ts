@@ -30,7 +30,7 @@ import { associatedFile, FILE_ID, policyFileRefs, privateFileUrl, type PolicyFil
 import { clock } from './clock.js';
 import { SlackAccessDenied, SlackAccessUnverified, SlackAccessGrantDenied, SlackFileAccessUnverified, SlackScopeEvidenceError, SlackAccessInputError, accessContextOriginalMessage, withAccessContext, SlackAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
 import { guidance, toolHint } from './tool-guidance.js';
-import { NOTHING_RETURNED, SLACK_TS, readBounded, readOptions, type HistoryReadResult, type ReadStop } from './history-read.js';
+import { NOTHING_RETURNED, SLACK_TS, authorIdSource, readBounded, readOptions, type HistoryReadResult, type ReadStop } from './history-read.js';
 import {
   formatSlackText,
   extractSlackUserIds,
@@ -2427,7 +2427,7 @@ export class SlackAdapter {
     if (!channelId) {
       throw new Error(
         `Nothing was sent: Slack opened no DM with user ${userId}. ` +
-          this.hint("Check the id with find_user, which returns each person's userId, and call again.", "Copy a uid: from a mention." + this.hint(" Or copy a message's authorId from fetch_history results.")),
+          this.hint("Check the id with find_user, which returns each person's userId, and call again.", "Copy a uid: from a mention." + authorIdSource(this.toolEnabled)),
       );
     }
     const { messageId } = await this.sendMessage(channelId, text, {}, 'Nothing was sent');

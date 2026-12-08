@@ -152,3 +152,17 @@ test('an uncertain threaded policy post without the history grant names neither 
     assert.ok(text.endsWith(disabled.length === 0 ? main : manual), `${disabled.join(',') || 'none'} disabled: ${text}`);
   }
 });
+
+test('policy invalid user ID names each enabled reader when find_user is disabled', async t => {
+  for (const disabled of ['fetch_history', 'fetch_thread']) {
+    const reader = disabled === 'fetch_history' ? 'fetch_thread' : 'fetch_history';
+    const f = accessFixture();
+    const h = connectHost(new SlackMcplServer(f.adapter, { disabledTools: ['find_user', disabled] }));
+    t.after(() => h.close());
+    await initialize(h, false);
+    const text = await toolText(h, 'send_dm', { userId: 'bad', content: 'hi' });
+    assert.match(text, /Invalid Slack user ID/);
+    assert.ok(text.includes(`authorId from ${reader} results`), text);
+    assert.ok(!text.includes(disabled) && !text.includes('find_user'), text);
+  }
+});

@@ -214,7 +214,9 @@ export class SlackAccessPolicy {
   mayDmUser(userId: string): boolean { return this.dmUsers.has(userId); }
 
   requireDmUser(userId: string): void {
-    if (!USER_ID.test(userId)) throw new SlackAccessInputError(`Invalid Slack user ID ${rejectedValue(userId)}; ${this.toolEnabled('find_user') ? 'use find_user to choose a user' : 'ask someone with Slack access for the user ID'}`);
+    // Without find_user, each read still enabled shows its messages' authorId.
+    const readers = ['fetch_history', 'fetch_thread'].filter(this.toolEnabled);
+    if (!USER_ID.test(userId)) throw new SlackAccessInputError(`Invalid Slack user ID ${rejectedValue(userId)}; ${this.toolEnabled('find_user') ? 'use find_user to choose a user' : `${readers.length ? `copy a message's authorId from ${readers.join(' or ')} results, or ` : ''}ask someone with Slack access for the user ID`}`);
     if (!this.mayDmUser(userId)) throw new SlackAccessDenied(`Direct messages with ${rejectedValue(userId)} are not allowed by the Slack access policy for allowed DM peers`);
   }
 

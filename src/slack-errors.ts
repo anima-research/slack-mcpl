@@ -37,7 +37,7 @@ import { SlackAccessDenied, SlackAccessInputError, SlackScopeEvidenceError } fro
 import { guidance, toolHint } from './tool-guidance.js';
 import { ErrorCode } from '@slack/web-api';
 import { connectionNeverMade, reactionName, SLACK_FAILED } from './content.js';
-import { NOTHING_RETURNED, PARENT_IDS, TS_FORM, readerIdSources } from './history-read.js';
+import { NOTHING_RETURNED, PARENT_IDS, TS_FORM, authorIdSource, readerIdSources } from './history-read.js';
 import {
   CALL_SECONDS,
   NoReadableConversations,
@@ -285,8 +285,12 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       // Policy mode knows whether this token could read the history at all.
       const left = postLeftBy(err);
       const noGrant = left?.policy && left.historyReadable === false;
+      // Without list_channels, send_dm's recorded DM id still lets fetch_history check.
+      const dm = !channel && !enabled('list_channels') ? left?.channelId : undefined;
       const where = noGrant
         ? `Slack directly, or ask someone in ${conversation} or whoever runs this host to (this bot lacks the history grant fetch_history needs)`
+        : dm
+        ? `fetch_history for DM ${dm}`
         : !channel
         ? "the DM's history (list_channels shows its id, and fetch_history its messages)"
         : thread
@@ -294,7 +298,7 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
           : `fetch_history for ${conversation}`;
       const check = hint(where, 'the conversation in Slack (ask someone with access)',
         // The no-grant text names fetch_history, so a threaded post checks it too.
-        !channel ? ['list_channels', 'fetch_history'] : thread ? ['fetch_thread', ...(noGrant ? ['fetch_history'] : [])] : ['fetch_history']);
+        dm ? ['fetch_history'] : !channel ? ['list_channels', 'fetch_history'] : thread ? ['fetch_thread', ...(noGrant ? ['fetch_history'] : [])] : ['fetch_history']);
       if (call.tool === 'upload_file') {
         if (policyUploadDetail) return `${cause}${note}.`;
         return (
@@ -509,7 +513,7 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       const value = given(bound);
       return (
         `${lead}: ${bound}${value ? ` ${value}` : ''} isn't a message id, ${TS_FORM}. Take one from ` +
-        hint("fetch_history's ids, or from a message's id=.", "a message's id=.")
+        hint("fetch_history's ids, or from a message's id=.", `a message's id=${readerIdSources(enabled, false)}.`)
       );
     }
     case 'cant_update_message':
@@ -632,7 +636,7 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
         : undefined;
     case 'user_not_found':
       return guidance(
-        `${lead}: Slack has no user ${userId ?? 'by the id given'}. ${RECALLED}.`, hint("find_user returns each person's userId.", "Copy a uid: from a mention.")
+        `${lead}: Slack has no user ${userId ?? 'by the id given'}. ${RECALLED}.`, hint("find_user returns each person's userId.", "Copy a uid: from a mention." + authorIdSource(enabled))
       );
     case 'user_not_visible':
       return (
