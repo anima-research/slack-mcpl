@@ -2405,7 +2405,9 @@ export class SlackAdapter {
     return associatedFile(result?.file, fileId, channelId);
   }
 
-  /** Fresh admission and file evidence on every call; no raw metadata leaves the adapter. */
+  /** Fresh admission (metadata, or a history proof for an eligible fallback pin,
+   * rechecked after files.info) and file evidence on every call; no raw metadata
+   * leaves the adapter. */
   async resolveFileDownload(channelId: string, fileId: string): Promise<URL> {
     if (!this.accessPolicy) throw new Error('Slack access policy is not configured');
     return withAccessContext('Nothing was fetched', async () => {
@@ -3110,7 +3112,8 @@ export class SlackAdapter {
         && typeof event.text === 'string' && extractSlackUserIds(event.text).includes(this.botUserId));
       if (!addressed && this.ambientMessageFilter && !this.ambientMessageFilter(event.channel)) return;
       if (this.stopping) throw EVENT_SHUTDOWN;
-      // Local checks can only deny; fresh metadata remains authoritative.
+      // Local checks can only deny; fresh metadata, or a fresh history proof
+      // for an eligible fallback pin, decides admission.
       if ((event.channel_type === 'mpim' && (this.disableDms || !this.accessPolicy.namesGroupDm(event.channel)))
           || (event.channel.startsWith('D') && !this.accessPolicy.namesGroupDm(event.channel) && (this.dmsDisabled || !this.accessPolicy.mayDmUser(event.user)
           || (this.dmUsers && !this.dmUsers.includes(event.user))))

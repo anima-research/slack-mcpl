@@ -199,7 +199,8 @@ export class SlackAccessPolicy {
       && this.historyFallbackChannels.has(channelId);
   }
 
-  /** Cheap veto only; fresh metadata still decides admission. */
+  /** Cheap veto only; fresh metadata, or a fresh history proof for an eligible
+   * fallback pin (see usesHistoryMembershipFallback), decides admission. */
   mayRead(channelId: string): boolean {
     return channelId.startsWith('D') ? this.dmsWritable : this.readJoinedChannels || this.groupDms.has(channelId);
   }
@@ -237,7 +238,8 @@ export class SlackAccessPolicy {
     return ((this.readJoinedChannels || this.groupDms.has(channelId)) && this.writeChannels.has(channelId)) || (channelId.startsWith('D') && this.dmsWritable);
   }
 
-  /** A rejection-only listing hint; fresh metadata still decides admission. */
+  /** A rejection-only listing hint; fresh metadata still decides admission
+   * (group DMs are never history-fallback pins). */
   namesGroupDm(channelId: string): boolean { return this.groupDms.has(channelId); }
 
   requireScope(scopes: readonly string[] | undefined, needed: string): void {
