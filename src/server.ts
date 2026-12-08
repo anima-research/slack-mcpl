@@ -875,9 +875,10 @@ export class SlackMcplServer {
         let data: Buffer;
         let rest: ReturnType<typeof extras>;
         // Without a path policy, path isn't in the schema, and an argument
-        // given as path is left unread, as before path uploads existed.
+        // given as path is left unread, as before path uploads existed. An
+        // empty path, like the other optional arguments, isn't given.
         const reader = this.pathReader;
-        if (reader && given('path')) {
+        if (reader && given('path') && args.path !== '') {
           if (['path', 'content', 'contentBase64'].filter(given).length !== 1) {
             throw refuse('pass exactly one of path, content or contentBase64');
           }
@@ -894,6 +895,11 @@ export class SlackMcplServer {
           catch (err) { throw refuse((err as Error).message); }
           if (data.byteLength === 0) throw refuse('path names an empty file: give a file with at least one byte');
         } else {
+          // With path uploads enabled, a call giving no source at all is told
+          // all three, before the filename only inline content needs.
+          if (reader && !given('content') && !given('contentBase64')) {
+            throw refuse('pass exactly one of path, content or contentBase64');
+          }
           filename = this.requireString(args, 'filename');
           if (given('content') === given('contentBase64')) throw refuse('pass exactly one of content or contentBase64');
           const key = given('content') ? 'content' : 'contentBase64';

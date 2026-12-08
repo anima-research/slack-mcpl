@@ -69,15 +69,18 @@ test('startup checks existing directory roots and releases all probe descriptors
 });
 
 test('startup refuses missing Python/capability without leaking diagnostics; unrestricted needs no Python', t => {
-  const root = fixture(t);
+  const root = fixture(t), saved = process.env.PATH;
+  process.env.PATH = '/usr/bin:/opt/local/bin:relative';
+  t.after(() => { process.env.PATH = saved; });
   const mock = t.mock.method(childProcess, 'spawnSync', () => ({ status: 1, stdout: '', stderr: 'private diagnostic' }));
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   refused(start(JSON.stringify({ mode: 'restricted', directories: [root] })));
   const result = start('{"mode":"unrestricted","maxBytes":1}');
   assert.ok('settings' in result);
   assert.deepEqual(result.settings.pathUploads, { mode: 'unrestricted', maxBytes: 1 });
-  // One probe for each fixed install location, none for unrestricted mode.
-  assert.equal(mock.mock.callCount(), 4);
+  // One probe for each fixed install location and each absolute PATH
+  // directory not among them, none for unrestricted mode.
+  assert.equal(mock.mock.callCount(), 5);
 });
 
 test('startup refuses both enabled modes on Windows without affecting inline-only', t => {

@@ -1,7 +1,7 @@
 import { constants, openSync, closeSync, fstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from './content.js';
 
 type PathUploadMode = { mode: 'restricted'; directories: string[] } | { mode: 'unrestricted' };
@@ -50,9 +50,19 @@ export function validatePathUploadPolicy(value: unknown): PathUploadPolicy {
   return Object.freeze({ mode: 'restricted', directories, maxBytes });
 }
 
+// Each refusal says whether calling again can help. What the agent can't
+// change is the connector's: it is told to ask whoever runs it, never which
+// directories are configured or what path was refused.
+const ASK = 'ask whoever runs this connector';
+const SAME_PATH = "Calling again with the same path won't help";
+/** On the connector's side and maybe brief, such as a process limit. */
+const HOST_FAULT = "this is on the connector's side, not the path's. Calling again may work if it was brief; " +
+  `if it keeps failing, ${ASK}`;
+
 /** A path upload refused for its size, naming the configured limit. */
 function tooLarge(limit: number): Error {
-  return new Error(`File exceeds the path upload limit of ${limit} bytes (${mebibytes(limit)})`);
+  return new Error(`File exceeds the path upload limit of ${limit} bytes (${mebibytes(limit)}). ` +
+    `${SAME_PATH}: give a smaller file, such as this one split into parts, or ${ASK} to raise the limit`);
 }
 
 const REQUEST_LIMIT = 64 * 1024;
@@ -62,13 +72,45 @@ const GROWTH_CHUNK = 64 * 1024;
 const STDERR_LIMIT = 1024;
 /** How long a path read has in either mode, and each Python probe at startup. */
 const READ_TIMEOUT_MS = 5000;
+/** A read not finished within READ_TIMEOUT_MS, in either mode. */
+function timedOut(what: string): Error {
+  return new Error(`${what} timed out: the read didn't finish within its ${READ_TIMEOUT_MS / 1000} s limit. ` +
+    `Calling again may work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} ` +
+    'to check the filesystem the file is on');
+}
+const NOT_ABSOLUTE = `Upload path must be absolute without NUL. ${SAME_PATH}: give the file's full path, starting with /`;
+const CLOSED = `Path upload reader is closed: the connector is closing or closed. Calling again won't help until whoever runs it starts it again`;
+const COULD_NOT_START = `Could not start restricted upload reader: ${HOST_FAULT}`;
+const READER_FAILED = `Restricted upload reader failed: ${HOST_FAULT}`;
+const NOT_REGULAR = `Upload path must name a regular file. ${SAME_PATH}: give a regular file, not a directory, device, FIFO or socket`;
 const PYTHON_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
+
+/** Where restricted mode looks for python3, in order: the fixed install
+ *  locations, then each directory on the connector's own PATH not among them.
+ *  An empty or relative PATH entry, which would name the working directory, is
+ *  passed over. */
+function pythonCandidates(): string[] {
+  const dirs = PYTHON_PATH.split(':');
+  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(entry) || entry.includes('\0')) continue;
+    const dir = resolve(entry);
+    if (!dirs.includes(dir)) dirs.push(dir);
+  }
+  return dirs.map((dir) => join(dir, 'python3'));
+}
 const WORKER_ERRORS: Record<string, string> = {
-  INVALID: 'Invalid restricted upload path',
-  ROOT_CHANGED: 'Configured upload root was replaced or moved',
-  OUTSIDE: 'Opened upload file is outside the pinned root or no longer linked',
-  NOT_REGULAR: 'Upload path must name a regular file',
-  UNREADABLE: 'Upload path is unreadable, unverifiable or contains a symlink',
+  // The parent sends only paths the worker takes; one it refuses is the
+  // connector's fault, not the agent's.
+  INVALID: `Invalid restricted upload request: ${HOST_FAULT}`,
+  ROOT_CHANGED: "Configured upload root was replaced or moved: this is on the connector's side, not the path's. " +
+    `Calling again won't help while it stays so: ${ASK} to put the directory back or restart the connector`,
+  OUTSIDE: 'Opened upload file is outside the pinned root or no longer linked: it, or a directory on its path, ' +
+    'may have been moved or removed while it was read. Calling again may work once it has stopped changing; ' +
+    `otherwise give another file, or ${ASK}`,
+  NOT_REGULAR,
+  UNREADABLE: 'Upload path is unreadable, unverifiable or contains a symlink: check that the file exists and that ' +
+    `no part of its path below the configured directory is a symlink. ${SAME_PATH} unless that changes; ` +
+    `if it exists without one, ${ASK} to make it readable to the connector`,
 };
 
 const PYTHON_COMMON = String.raw`
@@ -234,11 +276,11 @@ export class PathUploadReader {
     }
     try {
       if (this.policy.mode === 'restricted') {
-        // Each fixed operator install location in turn, never cwd or user
-        // environment values, until a python3 passes the probe: one too old
-        // earlier on the list doesn't hide a supported one later.
-        for (const dir of PYTHON_PATH.split(':')) {
-          this.python = probePython(`${dir}/python3`);
+        // Each candidate in turn, never the working directory, until a
+        // python3 passes the probe: one too old earlier on the list doesn't
+        // hide a supported one later.
+        for (const candidate of pythonCandidates()) {
+          this.python = probePython(candidate);
           if (this.python) break;
         }
         if (!this.python) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
@@ -265,18 +307,23 @@ export class PathUploadReader {
   }
 
   async read(absolutePath: string): Promise<Buffer> {
-    if (this.closed) throw new Error('Path upload reader is closed');
+    if (this.closed) throw new Error(CLOSED);
     if (typeof absolutePath !== 'string' || !isAbsolute(absolutePath) || absolutePath.includes('\0')) {
-      throw new Error('Upload path must be absolute without NUL');
+      throw new Error(NOT_ABSOLUTE);
     }
     if (this.policy.mode === 'unrestricted') return this.readUnrestricted(absolutePath);
-    if (absolutePath.split(sep).includes('..')) throw new Error('Restricted upload paths cannot contain parent traversal');
+    if (absolutePath.split(sep).includes('..')) {
+      throw new Error(`Restricted upload paths cannot contain parent traversal. ${SAME_PATH}: give it without '..' parts`);
+    }
     const normalized = resolve(absolutePath);
     const matches = this.roots.flatMap((root) => [...new Set([root.alias, root.canonical])].map((prefix) => ({ root, prefix, suffix: relative(prefix, normalized) })))
       .filter(({ suffix }) => suffix !== '' && suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix))
       .sort((a, b) => b.prefix.length - a.prefix.length);
     const match = matches[0];
-    if (!match) throw new Error('Upload path is outside the configured directories or names a directory');
+    if (!match) {
+      throw new Error(`Upload path is outside the configured directories or names a directory. ${SAME_PATH}: ` +
+        `give a file inside those directories. This tool doesn't list them: ${ASK} which directories it may read`);
+    }
     return this.readRestricted(match.root, match.suffix.split(sep));
   }
 
@@ -298,11 +345,21 @@ export class PathUploadReader {
   private readRestricted(root: Root, parts: string[]): Promise<Buffer> {
     const limit = this.policy.maxBytes;
     const input = JSON.stringify({ root: root.canonical, pinned: root.kernel, parts, limit });
-    if (Buffer.byteLength(input) > REQUEST_LIMIT) return Promise.reject(new Error('Upload path is too long'));
+    if (Buffer.byteLength(input) > REQUEST_LIMIT) {
+      return Promise.reject(new Error(`Upload path is too long. ${SAME_PATH}: give a shorter path to the file`));
+    }
     return new Promise((resolveRead, reject) => {
-      const child = spawn(this.python!, ['-I', '-S', '-c', RESTRICTED_UPLOAD_WORKER_SOURCE], {
-        cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, stdio: ['pipe', 'pipe', 'pipe', root.fd],
-      });
+      let child: ChildProcess;
+      // spawn throws, rather than emitting 'error', for an errno other than
+      // the few it reports as events, such as ENOMEM: no child is left then.
+      try {
+        child = spawn(this.python!, ['-I', '-S', '-c', RESTRICTED_UPLOAD_WORKER_SOURCE], {
+          cwd: '/', shell: false, env: { PATH: PYTHON_PATH }, stdio: ['pipe', 'pipe', 'pipe', root.fd],
+        });
+      } catch {
+        reject(new Error(COULD_NOT_START));
+        return;
+      }
       const chunks: Buffer[] = []; let size = 0, stderr = '', stderrSize = 0, settled = false;
       // The caller's answer comes at the first failure, the timer, or the
       // worker's clean exit, whichever is first. A worker killed in I/O that
@@ -310,22 +367,22 @@ export class PathUploadReader {
       // children until it closes, and the reader's roots stay open until then.
       const settle = (answer: () => void) => { if (!settled) { settled = true; clearTimeout(timeout); answer(); } };
       const fail = (error: Error) => { settle(() => reject(error)); child.kill('SIGKILL'); };
-      const timeout = setTimeout(() => fail(new Error('Restricted upload read timed out')), READ_TIMEOUT_MS);
-      this.children.set(child, () => fail(new Error('Path upload reader is closed')));
+      const timeout = setTimeout(() => fail(timedOut('Restricted upload read')), READ_TIMEOUT_MS);
+      this.children.set(child, () => fail(new Error(CLOSED)));
       // Attached first: on EMFILE or ENFILE, spawn returns before it sets the
       // child's stdio, then emits 'error' and 'close'.
-      child.on('error', () => fail(new Error('Could not start restricted upload reader')));
+      child.on('error', () => fail(new Error(COULD_NOT_START)));
       child.on('close', (code) => {
         this.children.delete(child);
         this.releaseRoots();
         if (code !== 0 || stderrSize !== 0) {
           settle(() => reject(stderr === 'TOO_LARGE' ? tooLarge(limit)
-            : new Error(Object.hasOwn(WORKER_ERRORS, stderr) ? WORKER_ERRORS[stderr] : 'Restricted upload reader failed')));
+            : new Error(Object.hasOwn(WORKER_ERRORS, stderr) ? WORKER_ERRORS[stderr] : READER_FAILED)));
         }
         else settle(() => resolveRead(Buffer.concat(chunks, size)));
       });
       if (!child.stdin || !child.stdout || !child.stderr) {
-        fail(new Error('Could not start restricted upload reader'));
+        fail(new Error(COULD_NOT_START));
         return;
       }
       child.stdout.on('data', (chunk: Buffer) => {
@@ -335,10 +392,10 @@ export class PathUploadReader {
       });
       child.stderr.on('data', (chunk: Buffer) => {
         stderrSize += chunk.length;
-        if (stderrSize > STDERR_LIMIT) fail(new Error('Restricted upload reader failed'));
+        if (stderrSize > STDERR_LIMIT) fail(new Error(READER_FAILED));
         else stderr += chunk.toString('utf8');
       });
-      child.stdin.on('error', () => fail(new Error('Could not send restricted upload request')));
+      child.stdin.on('error', () => fail(new Error(`Could not send restricted upload request: ${HOST_FAULT}`)));
       child.stdin.end(input);
     });
   }
@@ -349,21 +406,22 @@ export class PathUploadReader {
   private readUnrestricted(path: string): Promise<Buffer> {
     let late = false;
     return new Promise((resolveRead, reject) => {
-      const timeout = setTimeout(() => { late = true; reject(new Error('Upload path read timed out')); }, READ_TIMEOUT_MS);
+      const timeout = setTimeout(() => { late = true; reject(timedOut('Upload path read')); }, READ_TIMEOUT_MS);
       this.readUnrestrictedFile(path, () => late).then(resolveRead, reject).finally(() => clearTimeout(timeout));
     });
   }
 
   private async readUnrestrictedFile(path: string, late: () => boolean): Promise<Buffer> {
     const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
-      throw new Error('Upload path is unreadable');
+      throw new Error(`Upload path is unreadable: check that the file exists. ${SAME_PATH} unless that changes; ` +
+        `if it exists, ${ASK} to make it readable to the connector's account`);
     });
-    const abandoned = () => new Error('Upload path read timed out');
+    const abandoned = () => timedOut('Upload path read');
     try {
       if (late()) throw abandoned();
       const stat = await file.stat();
       if (late()) throw abandoned();
-      if (!stat.isFile()) throw new Error('Upload path must name a regular file');
+      if (!stat.isFile()) throw new Error(NOT_REGULAR);
       const limit = this.policy.maxBytes;
       if (stat.size > limit) throw tooLarge(limit);
       // A buffer of the size fstat gave and one byte more, to see a file that

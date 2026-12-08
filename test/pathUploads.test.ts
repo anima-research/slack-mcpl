@@ -110,11 +110,34 @@ test('path cardinality, metadata and empty-file failures have no Slack effect', 
     {path: h.path, filename: ''}, {path: 42}, {path: ''}]) {
     assert.equal((await h.call(args)).isError, true);
   }
+  // Empty messageId, title and comment count as not given.
+  assert.equal((await h.call({path: h.path, messageId: '', title: '', comment: ''})).isError, undefined);
+  assert.equal(h.uploads[0].thread_ts, undefined);
+  assert.equal(h.started.length, 1);
   writeFileSync(h.path, '');
   const empty = await h.call({path: h.path});
   assert.equal(empty.isError, true);
   assert.match(empty.content[0].text, /empty/i);
-  assert.equal(h.started.length, 0);
+  assert.equal(h.started.length, 1);
+});
+
+test('an empty path counts as not given: inline content goes as on main, and alone it is no source', async t => {
+  const h = await fixture(t, 'restricted');
+  assert.equal((await h.call({path: '', filename: 'inline.txt', content: 'inline'})).isError, undefined);
+  assert.equal((await h.call({path: '', filename: 'inline.bin', contentBase64: 'aW5saW5l'})).isError, undefined);
+  assert.deepEqual(h.uploads.map((upload: any) => [upload.filename, upload.file.toString()]),
+    [['inline.txt', 'inline'], ['inline.bin', 'inline']]);
+  // With nothing else given, an empty path is refused as no source at all,
+  // as a call without path is, not as a path that isn't absolute.
+  for (const args of [{path: ''}, {}, {path: '', filename: 'f'}, {filename: 'f'}, {path: null}]) {
+    const refused = await h.call(args);
+    assert.equal(refused.content[0].text, 'Nothing was uploaded: pass exactly one of path, content or contentBase64',
+      JSON.stringify(args));
+  }
+  // An empty inline source still counts as given, and is refused as empty.
+  const emptyInline = await h.call({path: '', filename: 'f', content: ''});
+  assert.equal(emptyInline.content[0].text, "Nothing was uploaded: content is empty: give the file's content, at least one byte");
+  assert.equal(h.started.length, 2);
 });
 
 for (const options of [{sendChannels: ['COTHER']}, {disableDms: true}]) {
@@ -188,10 +211,15 @@ test('restricted path refusals state that nothing was uploaded and do not echo o
   const outside = mkdtempSync(join(tmpdir(), 'outside-upload-'));
   t.after(() => rmSync(outside, {recursive: true, force: true}));
   const file = join(outside, 'private-file'); writeFileSync(file, 'outside');
-  for (const path of [file, `${h.directory}/../private-file`, join(h.directory, 'missing')]) {
+  for (const [path, remedy] of [
+    [file, /won't help: give a file inside those directories\. This tool doesn't list them: ask whoever runs this connector which directories it may read$/],
+    [`${h.directory}/../private-file`, /won't help: give it without '\.\.' parts$/],
+    [join(h.directory, 'missing'), /won't help unless that changes; if it exists without one, ask whoever runs this connector to make it readable to the connector$/],
+  ] as const) {
     const result = await h.call({path});
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, /^Nothing was uploaded:/);
+    assert.match(result.content[0].text, remedy);
     assert.ok(!result.content[0].text.includes(outside));
     assert.ok(!result.content[0].text.includes('private-file'));
     assert.ok(!result.content[0].text.includes(h.directory));

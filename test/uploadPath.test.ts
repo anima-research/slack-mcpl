@@ -20,6 +20,22 @@ function fixture(t: any) {
   t.after(() => rmSync(base, { recursive: true, force: true }));
   return { base, root, outside };
 }
+// Refusals as the agent reads them: each says whether calling again can help,
+// and what only the connector's operator can change says to ask them.
+const SAME = "Calling again with the same path won't help";
+const ASK = 'ask whoever runs this connector';
+const HOST = "this is on the connector's side, not the path's. Calling again may work if it was brief; " +
+  `if it keeps failing, ${ASK}`;
+const tooLarge = (limit: number, mib: string) => `File exceeds the path upload limit of ${limit} bytes (${mib}). ` +
+  `${SAME}: give a smaller file, such as this one split into parts, or ${ASK} to raise the limit`;
+const timedOut = (what: string) => `${what} timed out: the read didn't finish within its 5 s limit. Calling again may ` +
+  `work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} to check the filesystem the file is on`;
+const CLOSED = "Path upload reader is closed: the connector is closing or closed. Calling again won't help until " +
+  'whoever runs it starts it again';
+const COULD_NOT_START = `Could not start restricted upload reader: ${HOST}`;
+const ROOT_CHANGED = "Configured upload root was replaced or moved: this is on the connector's side, not the path's. " +
+  `Calling again won't help while it stays so: ${ASK} to put the directory back or restart the connector`;
+
 function reader(t: any, root: string) {
   const value = new PathUploadReader({ mode: 'restricted', directories: [root] });
   t.after(() => value.close());
@@ -86,12 +102,12 @@ for (const mode of ['unrestricted', 'restricted'] as const) {
         t.after(() => r.close());
         return r;
       };
-      await assert.rejects(open().read(path), { message: 'File exceeds the path upload limit of 5242880 bytes (5 MiB)' });
+      await assert.rejects(open().read(path), { message: tooLarge(5242880, '5 MiB') });
       const data = await open(8 * 1024 * 1024).read(path);
       assert.equal(data.length, 6 * 1024 * 1024);
       assert.ok(data.every((byte) => byte === 7));
       await assert.rejects(open(6 * 1024 * 1024 - 1).read(path),
-        { message: 'File exceeds the path upload limit of 6291455 bytes (6 MiB)' });
+        { message: tooLarge(6291455, '6 MiB') });
     });
 }
 
@@ -157,7 +173,8 @@ test('unrestricted mode needs no Python, permits symlinks and retains OS access 
   const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
   symlinkSync(join(h.outside, 'file'), join(h.root, 'link'));
   assert.deepEqual(await r.read(join(h.root, 'link')), Buffer.from('outside'));
-  await assert.rejects(r.read(join(h.base, 'missing')), { message: 'Upload path is unreadable' });
+  await assert.rejects(r.read(join(h.base, 'missing')), { message: `Upload path is unreadable: check that the file exists. ${SAME} ` +
+    `unless that changes; if it exists, ${ASK} to make it readable to the connector's account` });
 });
 
 test('restricted mode fails closed when optional Python capability probing fails', (t) => {
@@ -206,7 +223,7 @@ test('unrestricted reader allocates from the file\'s size and stops a file growi
   }));
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   const r = new PathUploadReader({ mode: 'unrestricted', maxBytes }); t.after(() => r.close());
-  await assert.rejects(r.read(join(fixture(t).root, 'growing')), { message: 'File exceeds the path upload limit of 8388608 bytes (8 MiB)' });
+  await assert.rejects(r.read(join(fixture(t).root, 'growing')), { message: tooLarge(8388608, '8 MiB') });
   assert.equal(capacity, maxBytes + 1);
   assert.equal(sizes[0], 4); // the size fstat gave, and one byte more
   assert.ok(sizes.every((size) => size <= 64 * 1024));
@@ -221,7 +238,7 @@ test('unrestricted reader refuses a file fstat says is past maxBytes before read
   }));
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   const r = new PathUploadReader({ mode: 'unrestricted', maxBytes: 1000 }); t.after(() => r.close());
-  await assert.rejects(r.read(join(fixture(t).root, 'huge')), { message: 'File exceeds the path upload limit of 1000 bytes (under 0.01 MiB)' });
+  await assert.rejects(r.read(join(fixture(t).root, 'huge')), { message: tooLarge(1000, 'under 0.01 MiB') });
   assert.equal(reads, 0);
 });
 
@@ -326,7 +343,7 @@ test('helper uses isolated Python, fixed environment, fd3 and sanitized failures
     queueMicrotask(() => { child.stdout.emit('data', Buffer.from('partial data')); child.stderr.emit('data', Buffer.from('untrusted token-shaped test value')); child.emit('close', 1); });
     return child;
   });
-  await assert.rejects(r.read(join(h.root, 'file')), (error: any) => { assert.equal(error.message, 'Restricted upload reader failed'); return true; });
+  await assert.rejects(r.read(join(h.root, 'file')), (error: any) => { assert.equal(error.message, `Restricted upload reader failed: ${HOST}`); return true; });
 });
 
 for (const stream of ['stdout', 'stderr']) {
@@ -374,7 +391,7 @@ test('asynchronous helper startup errors are sanitized', async (t) => {
   const h = fixture(t), r = reader(t, h.root), child = fakeChild();
   replaceSpawn(t, () => { queueMicrotask(() => { child.emit('error', new Error('private diagnostic')); child.emit('close', -1); }); return child; });
   await assert.rejects(r.read(join(h.root, 'file')), (error: any) => {
-    assert.equal(error.message, 'Could not start restricted upload reader'); return true;
+    assert.equal(error.message, COULD_NOT_START); return true;
   });
 });
 
@@ -415,11 +432,44 @@ test('the Python probe passes over an unsupported python3 to a supported one lat
   assert.ok(commands.length >= 2); assert.notEqual(commands[0], commands[1]);
 });
 
+test('after the fixed locations, python3 is looked for in each absolute PATH directory not yet tried, in order', (t) => {
+  const h = fixture(t), python: string = (reader(t, h.root) as any).python, bin = join(h.base, 'bin'), other = join(h.base, 'other');
+  const fixed = ['/usr/bin/python3', '/bin/python3', '/usr/local/bin/python3', '/opt/homebrew/bin/python3'];
+  const saved = process.env.PATH;
+  // Empty and relative entries would name the working directory, so they are
+  // passed over, and so is a directory already tried, however it is spelled.
+  process.env.PATH = ['', 'relative/bin', '.', '/usr/bin', `${bin}/`, other, bin].join(':');
+  t.after(() => { process.env.PATH = saved; });
+  const original = childProcess.spawnSync;
+  let commands: string[] = [], supported = '';
+  const mock = t.mock.method(childProcess, 'spawnSync', (command: string, args: string[], opts: any) => {
+    // The pin-time root probe (given the root as fd 3) runs the Python found.
+    if (opts.stdio) return (original as any)(command, args, opts);
+    commands.push(command);
+    // Every candidate is checked as a fixed one is: only the one taken here works.
+    if (command !== supported) return { status: 1, stderr: 'RuntimeError: unsupported platform', stdout: '' };
+    return (original as any)(python, args, opts);
+  });
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  supported = join(other, 'python3');
+  assert.equal((reader(t, h.root) as any).python, python);
+  assert.deepEqual(commands, [...fixed, join(bin, 'python3'), join(other, 'python3')]);
+  commands = []; supported = 'none';
+  assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [h.root] }),
+    { message: 'Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots' });
+  assert.deepEqual(commands, [...fixed, join(bin, 'python3'), join(other, 'python3')]);
+});
+
 test('restricted startup refuses a root whose ancestor is searchable but cannot be opened for reading', (t) => {
   const h = fixture(t), ancestor = join(h.base, 'search-only'), root = join(ancestor, 'reports');
   mkdirSync(root, { recursive: true }); writeFileSync(join(root, 'file'), 'report');
   fs.chmodSync(ancestor, 0o311);
   try {
+    // An account that bypasses file permissions (root, CAP_DAC_OVERRIDE or
+    // CAP_DAC_READ_SEARCH) opens it all the same: the mode can't test it there.
+    let opens = true;
+    try { closeSync(openSync(ancestor, constants.O_RDONLY | constants.O_DIRECTORY)); } catch { opens = false; }
+    if (opens) { t.skip('this account opens directories whatever their mode, as root does'); return; }
     assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [root] }),
       { message: 'Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots' });
   } finally { fs.chmodSync(ancestor, 0o755); }
@@ -436,10 +486,30 @@ test('a helper spawned without stdio, as on descriptor exhaustion, is refused, a
     return child;
   });
   const closed = new Promise((done) => child.once('close', done));
-  await assert.rejects(r.read(join(h.root, 'file')), { message: 'Could not start restricted upload reader' });
+  await assert.rejects(r.read(join(h.root, 'file')), { message: COULD_NOT_START });
   // The root is released once the reader is closed and the child has closed.
   r.close(); await closed;
   assert.throws(() => fstatSync(rootFd), /bad file descriptor|EBADF/);
+});
+
+test('a spawn that throws, as Node does for ENOMEM, is refused as a reader that cannot start, and the root stays usable', async (t) => {
+  const h = fixture(t), r = reader(t, h.root);
+  // Node throws from spawn() itself for an errno other than the few it
+  // reports as events; UV_ENOMEM is one. Injected at the native handle, so
+  // the throw is Node's own.
+  // ChildProcess.prototype.spawn is Node's own, not in its types.
+  const prototype: any = childProcess.ChildProcess.prototype, original = prototype.spawn;
+  let injected = 0;
+  const mock = t.mock.method(prototype, 'spawn', function (this: any, options: unknown) {
+    injected++;
+    this._handle.spawn = () => -12;
+    return original.call(this, options);
+  });
+  await assert.rejects(r.read(join(h.root, 'file')), { message: COULD_NOT_START });
+  assert.equal(injected, 1);
+  assert.equal((r as any).children.size, 0);
+  mock.mock.restore();
+  assert.deepEqual(await r.read(join(h.root, 'file')), Buffer.from('safe'));
 });
 
 for (const stall of ['open', 'read'] as const) {
@@ -465,7 +535,7 @@ for (const stall of ['open', 'read'] as const) {
     await new Promise((done) => setImmediate(done));
     t.mock.timers.tick(5000);
     await new Promise((done) => setImmediate(done));
-    assert.equal(outcome, 'Upload path read timed out');
+    assert.equal(outcome, timedOut('Upload path read'));
     finish();
     await new Promise((done) => setImmediate(done));
     assert.equal(closed, 1); assert.equal(reads, stall === 'read' ? 1 : 0);
@@ -485,7 +555,7 @@ test('a root moved once the walk has found it is refused, not taken as its own e
     if (source !== args[3]) injected++;
     return original(executable, [...args.slice(0, 3), source], opts);
   });
-  await assert.rejects(r.read(join(h.root, 'nested', 'file')), { message: 'Configured upload root was replaced or moved' });
+  await assert.rejects(r.read(join(h.root, 'nested', 'file')), { message: ROOT_CHANGED });
   assert.equal(injected, 1);
   assert.equal(existsSync(join(moved, 'nested', 'file')), true);
 });
@@ -502,7 +572,7 @@ for (const end of ['timer', 'reader close'] as const) {
     if (end === 'timer') t.mock.timers.tick(5000); else r.close();
     await new Promise((done) => setImmediate(done));
     assert.equal(child.kills, 1);
-    assert.equal(outcome, end === 'timer' ? 'Restricted upload read timed out' : 'Path upload reader is closed');
+    assert.equal(outcome, end === 'timer' ? timedOut('Restricted upload read') : CLOSED);
     r.close();
     assert.equal(fstatSync(rootFd).isDirectory(), true);
     child.emit('close', null);
@@ -522,5 +592,44 @@ for (const [name, stdout] of [['empty', ''], ['malformed', 'not json'], ['relati
     syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
     assert.equal((reader(t, h.root) as any).python, python);
     assert.notEqual(commands[0], commands[1]);
+  });
+}
+
+test('path refusals say whether calling again helps and whom to ask, without naming a root or the path', async (t) => {
+  const h = fixture(t), r = reader(t, h.root);
+  mkdirSync(join(h.root, 'dir')); symlinkSync(join(h.root, 'file'), join(h.root, 'link'));
+  const refusals: [string, string][] = [
+    [join(h.outside, 'file'), `Upload path is outside the configured directories or names a directory. ${SAME}: give a ` +
+      `file inside those directories. This tool doesn't list them: ${ASK} which directories it may read`],
+    [`${h.root}/dir/../file`, `Restricted upload paths cannot contain parent traversal. ${SAME}: give it without '..' parts`],
+    ['relative/file', `Upload path must be absolute without NUL. ${SAME}: give the file's full path, starting with /`],
+    [join(h.root, 'dir'), `Upload path must name a regular file. ${SAME}: give a regular file, not a directory, device, FIFO or socket`],
+    [`${h.root}/${'x'.repeat(70000)}`, `Upload path is too long. ${SAME}: give a shorter path to the file`],
+  ];
+  const unreadable = 'Upload path is unreadable, unverifiable or contains a symlink: check that the file exists and ' +
+    `that no part of its path below the configured directory is a symlink. ${SAME} unless that changes; if it exists ` +
+    `without one, ${ASK} to make it readable to the connector`;
+  for (const name of ['missing', 'link']) refusals.push([join(h.root, name), unreadable]);
+  for (const [path, message] of refusals) {
+    await assert.rejects(r.read(path), (error: Error) => {
+      assert.equal(error.message, message);
+      assert.ok(!error.message.includes(h.base) && !error.message.includes('/tmp'));
+      return true;
+    });
+  }
+  r.close();
+  await assert.rejects(r.read(join(h.root, 'file')), { message: CLOSED });
+});
+
+for (const [code, message] of [
+  ['OUTSIDE', 'Opened upload file is outside the pinned root or no longer linked: it, or a directory on its path, may ' +
+    'have been moved or removed while it was read. Calling again may work once it has stopped changing; otherwise ' +
+    `give another file, or ${ASK}`],
+  ['INVALID', `Invalid restricted upload request: ${HOST}`],
+] as const) {
+  test(`the worker's ${code} refusal says whether calling again helps and whom to ask`, async (t) => {
+    const h = fixture(t), r = reader(t, h.root), child = fakeChild();
+    replaceSpawn(t, () => { queueMicrotask(() => { child.stderr.emit('data', Buffer.from(code)); child.emit('close', 1); }); return child; });
+    await assert.rejects(r.read(join(h.root, 'file')), { message });
   });
 }

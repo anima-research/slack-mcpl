@@ -4,7 +4,8 @@
   4648 base64, padded where required, without whitespace or a data-URI
   prefix, on one line). Empty content, and text holding a lone UTF-16
   surrogate, are refused, and so is an optional argument that isn't a string;
-  JSON null counts as not given, and so does an empty optional argument.
+  JSON null counts as not given, and so does an empty `messageId`, `title` or
+  `comment`. An empty `filename`, `content` or `contentBase64` is refused.
   This server caps inline content at 5 MiB (5,242,880 bytes after encoding
   or decoding). It reads no filesystem path unless the operator enables
   path uploads, which may give `path` instead (see that entry). The same write rules
