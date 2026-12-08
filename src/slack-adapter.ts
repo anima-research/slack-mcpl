@@ -1502,7 +1502,8 @@ export class SlackAdapter {
       if (known?.(id)) { knownPins.add(id); continue; }
       for (let attempts = 0; ; attempts++) {
         checkCurrent();
-        // Like a foreground listing candidate: bounded by its call, never evicted as ambient work.
+        // A foreground pin is bounded by its call and never evicted. A background
+        // pin waits as ambient work: backlog eviction can retire its slot (failedPins below).
         const slot = await this.paceEventAdmission(id, { addressed: false }, waitOut ? undefined : latestRequestStart() ?? Infinity);
         checkCurrent();
         if (!slot && !waitOut) {

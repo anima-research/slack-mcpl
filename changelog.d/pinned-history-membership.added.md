@@ -40,6 +40,9 @@
 - Background registration skips and counts failed or retired candidates while
   announcing healthy ones. A successful untruncated refresh clears an earlier
   incomplete count even when some conversation types remain unreadable.
-- History-proof rate limits extend the shared inbound admission cooldown, just
-  like metadata-proof rate limits. Thread data pages use the separate replies
-  quota; proofs and channel/backscroll data pages use the history quota.
+- History-proof rate limits during pin listing/registration and inbound event
+  admission (including the final delivery check) extend the shared inbound
+  admission cooldown, as metadata-proof rate limits do. History proofs for
+  other operations, such as history/thread reads and sends, leave that
+  cooldown unchanged. Thread data pages use the separate replies quota;
+  proofs and channel/backscroll data pages use the history quota.

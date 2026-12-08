@@ -519,6 +519,7 @@ test('fallback listings distinguish listed pins from other public channels in bo
     assert.notEqual(response.isError, true);
     const text = JSON.stringify(response);
     assert.match(text, /other public channels and private channels/);
+    assert.match(text, /Some public conversations can be checked separately/, `${name} passes the configured-fallback flag`);
     assert.doesNotMatch(text, /leaves out public channels/);
     if (name === 'list_channels') assert.match(text, /CPINNED/);
     else assert.equal(JSON.parse(response.content[0].text).visible, 1);
