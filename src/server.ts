@@ -1,4 +1,4 @@
-import { SlackAccessDenied, SlackScopeEvidenceError } from './access-policy.js';
+import { HISTORY_MEMBERSHIP_PROOF, SlackAccessDenied, SlackScopeEvidenceError } from './access-policy.js';
 /**
  * SlackMcplServer — main MCPL server orchestrator.
  *
@@ -292,7 +292,7 @@ export class SlackMcplServer {
    *  ends; a registration it superseded may still be finishing after that. A
    *  refresh_channels answers at once while it's set. */
   private registering: number | undefined;
-  private registrationIncomplete?: PageTruncation;
+  private registrationIncomplete?: PageTruncation | { reason: 'admission_failed'; failed: number };
   private stateTracker = new StateTracker();
   /** Serial delivery within a conversation; different conversations stay independent. */
   private forwarding = new Map<string, Promise<void>>();
@@ -496,7 +496,7 @@ export class SlackMcplServer {
    *  connection has no host to register conversations with. Neither changes
    *  during a connection, as a grant can. */
   private offeredTools() {
-    return toolDefinitions.map(t => policySubscriptionTool(policyListingTool(t, this.slack.hasAccessPolicy), this.slack.hasAccessPolicy)).filter((t) =>
+    return toolDefinitions.map(t => policySubscriptionTool(policyListingTool(t, this.slack.hasAccessPolicy, this.slack.configuresHistoryFallback), this.slack.hasAccessPolicy)).filter((t) =>
       (t.name !== 'send_dm' || this.slack.dmsWritable) && (t.name !== 'refresh_channels' || this.mcplEnabled)).map((t) =>
         t.name === 'fetch_attachment' && this.slack.hasAccessPolicy ? {
           ...t,
@@ -981,7 +981,7 @@ export class SlackMcplServer {
         // or noted, as the tool's description says.
         if (leftOut.length === 0 && !admissionFailures && !truncation) return listed;
         return { _content: [textContent(toolResultJson(listed)),
-          ...(leftOut.length ? [textContent(leftOutNote(leftOut))] : []),
+          ...(leftOut.length ? [textContent(leftOutNote(leftOut, this.slack.hasAccessPolicy && conversations.some(c => c.kind === 'channel'), this.slack.hasHistoryFallbackPins))] : []),
           ...(truncation ? [textContent(listingTruncationNote(truncation))] : []),
           ...(admissionFailures ? [textContent(admissionIncompleteNote(admissionStop))] : [])] };
       }
@@ -1283,10 +1283,11 @@ export class SlackMcplServer {
         : await this.slack.listConversations(false, waitOut);
       const { conversations: convs, admissionFailures, truncation } = listing;
       if (!isCurrent()) return;
+      // Fallback pins only: without them main stores page truncation alone.
+      this.registrationIncomplete = admissionFailures && this.slack.configuresHistoryFallback ? { reason: 'admission_failed', failed: admissionFailures } : truncation;
       if (admissionFailures) console.error(`[slack-mcpl] Conversation registration incomplete: ${admissionFailures} candidate(s) skipped after failed admission; enumerated ${convs.length} eligible conversations. ` +
         `Transient failures may clear on retry: ask the connected agent to refresh channels or reconnect the host to rerun registration. ` +
         `Lasting access refusals require you to restore the Slack grant or membership, or check the configured policy, before trying again.`);
-      this.registrationIncomplete = truncation;
       if (truncation) console.error(`[slack-mcpl] Conversation registration incomplete: enumeration reached ${truncation.pages} pages; ` +
         `additional conversations may be missing. Review the adapter pagination.conversations option (or SLACK_CONVERSATION_PAGE_LIMIT for the executable), restart after changing it, then refresh_channels where available; repeating the same limit may omit the same conversations. Enumerated ${convs.length} eligible conversations; host acceptance is separate.`);
       descriptors = convs.map((c) => toDescriptor(c, this.slack.teamName, this.slack.canWrite(c.id)));
@@ -1444,7 +1445,7 @@ export class SlackMcplServer {
       );
     }
     const gone = () => this.conn !== conn || !!conn?.isClosed;
-    const { conversations: convs, leftOut: typesLeftOut, truncation, admissionFailures, admissionStop, skippedKnown = 0 } = await (this.slack.hasAccessPolicy
+    const { conversations: convs, leftOut: typesLeftOut, truncation, admissionFailures, admissionStop, skippedKnown = 0, skippedKnownPins } = await (this.slack.hasAccessPolicy
       ? this.slack.listConversations(false, undefined, () => !gone(), id => !!this.channelManager.get(mcplChannelId(id)))
       : this.slack.listConversations());
     const visible = convs.length + skippedKnown;
@@ -1493,7 +1494,7 @@ export class SlackMcplServer {
             ? 'No conversation was registered.'
             : truncation ? 'No additional conversations were registered from this incomplete scan.'
             : 'No new conversations: the host already has every one this listing found.') + leftOut +
-        (typesLeftOut.length > 0 ? ` ${leftOutNote(typesLeftOut)}` : '') + incompleteNote + knownNote,
+        (typesLeftOut.length > 0 ? ` ${leftOutNote(typesLeftOut, this.slack.hasAccessPolicy && (convs.some(c => c.kind === 'channel') || !!skippedKnownPins), this.slack.hasHistoryFallbackPins)}` : '') + incompleteNote + knownNote,
     };
   }
 
@@ -1929,9 +1930,11 @@ export class SlackMcplServer {
         meta = await this.deliveryLookup(this.slack.getConversationMeta(msg.channelId, true),
           `delivery admission for message ${msg.id} in ${msg.channelId}`,
           'retaining original admission only for classified transient Slack failures');
+        if (meta?.[HISTORY_MEMBERSHIP_PROOF]) this.slack.assertHistoryProofAllowed(msg.channelId);
         if (meta === undefined || (meta === null && !msg.isDM)) throw new TypeError('Final admission returned no result');
       } catch (err) {
         try {
+          this.slack.assertDeliveryFallbackAllowed(msg.channelId);
           this.slack.assertKnownDeliveryAdmission(msg.channelId);
         } catch (veto) { err = veto; }
         if (!isTransientSlackFailure(err)) {
