@@ -73,7 +73,7 @@ import { McplRpcError, capabilityDenied } from './errors.js';
 import { toolHint } from './tool-guidance.js';
 import { explainSlackError, isTransientSlackFailure } from './slack-errors.js';
 import { channelShown, mimeShown, nameShown, quotedLabel, senderText, toolResultJson, urlShown } from './framing.js';
-import { CHANNEL_IDS, NOTHING_RETURNED, PARENT_IDS, refuseUnknownArguments } from './history-read.js';
+import { CHANNEL_IDS, NOTHING_RETURNED, PARENT_IDS, readerIdSources, refuseUnknownArguments } from './history-read.js';
 import {
   fetchAttachmentBytes,
   parseSlackAttachmentUrl,
@@ -1163,12 +1163,13 @@ export class SlackMcplServer {
     if (key === 'userId') return toolHint(ARGUMENT_SOURCES[key], this.toolEnabled, 'Copy a uid: from a mention.' + toolHint(" Or copy a message\'s authorId from fetch_history results.", this.toolEnabled));
     // reply_message's messageId names a thread parent; the other tools' names the message itself.
     if (key === 'messageId') {
+      const readers = readerIdSources(this.toolEnabled, tool === 'reply_message');
       return toolHint(ARGUMENT_SOURCES.messageId, this.toolEnabled, tool === 'reply_message'
-        ? "Copy a reply's thread=, or a message's own id= when it shows no thread=."
-        : "Copy the message's own id= from where it arrived, or its messageId from the sending tool's result when that result has one.");
+        ? `Copy a reply's thread=, or a message's own id= when it shows no thread=${readers}.`
+        : `Copy the message's own id= from where it arrived, or its messageId from the sending tool's result when that result has one${readers}.`);
     }
     if (key === 'threadTs') {
-      return toolHint(ARGUMENT_SOURCES.threadTs, this.toolEnabled, "Copy a reply's thread=, or a message's own id= when it shows no thread=.");
+      return toolHint(ARGUMENT_SOURCES.threadTs, this.toolEnabled, `Copy a reply's thread=, or a message's own id= when it shows no thread=${readerIdSources(this.toolEnabled, true)}.`);
     }
     return ARGUMENT_SOURCES[key];
   }

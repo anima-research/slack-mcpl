@@ -175,7 +175,7 @@ for (const disabledTools of [['fetch_history'], ['fetch_thread'], ['reply_messag
     for (const name of ['delete_message', 'edit_message', 'add_reaction']) {
       const text = await call(h.host, name, { channelId: 'C1' });
       assert.match(text, /own id=/);
-      if (disabledTools[0] !== 'reply_message') assert.match(text, /messageId from the sending tool's result when that result has one\./);
+      if (disabledTools[0] !== 'reply_message') assert.match(text, /messageId from the sending tool's result when that result has one, or take it from fetch_/);
       assert.doesNotMatch(text, /thread=|reply_message/);
     }
     if (!disabledTools.includes('reply_message')) {
@@ -506,3 +506,37 @@ test('reconnected hosts retain policy-adjusted messaging grant declarations', as
     } finally { await h.close(); }
   }
 });
+
+// Each read tool is its own source of IDs: disabling one leaves the other named.
+for (const disabled of ['fetch_history', 'fetch_thread', 'reply_message']) {
+  const readers = ['fetch_history', 'fetch_thread'].filter(name => name !== disabled);
+  const enabled = (name: string) => name !== disabled;
+  test(`ID guidance keeps each enabled reader when ${disabled} is disabled`, async t => {
+    const h = connectHost(new SlackMcplServer(fakeSlack().slack, { disabledTools: [disabled] }));
+    t.after(() => h.close());
+    await initialize(h, false);
+    for (const name of ['delete_message', 'edit_message', 'add_reaction']) {
+      const text = await call(h.host, name, { channelId: 'C1' });
+      for (const reader of readers) assert.ok(text.includes(reader), `${name} missing ${reader}: ${text}`);
+      assert.ok(!text.includes(disabled), text);
+    }
+    const parents = [];
+    if (disabled !== 'reply_message') parents.push(await call(h.host, 'reply_message', { channelId: 'C1', content: 'hi' }));
+    if (disabled !== 'fetch_thread') parents.push(await call(h.host, 'fetch_thread', { channelId: 'C1' }), await call(h.host, 'fetch_thread', { channelId: 'C1', threadTs: 'x' }));
+    for (const text of parents) {
+      for (const reader of readers) assert.ok(text.includes(`rootTs in ${reader}`) || text.includes(`rootTs in fetch_history or fetch_thread`), `missing ${reader}: ${text}`);
+      assert.ok(!text.includes(disabled), text);
+    }
+    for (const [code, messageTools] of [['message_not_found', true], ['bad_timestamp', true], ['thread_not_found', false]] as const) {
+      const tools = messageTools ? ['delete_message', 'edit_message', 'add_reaction', 'reply_message', 'fetch_thread', 'upload_file'] : ['reply_message', 'fetch_thread', 'upload_file'];
+      for (const tool of tools.filter(enabled)) {
+        const text = explainSlackError(
+          { code: 'slack_webapi_platform_error', data: { error: code } },
+          { tool, args: { channelId: 'C1', messageId: '100.2', threadTs: '100.1' }, toolEnabled: enabled },
+        )!;
+        for (const reader of readers) assert.ok(text.includes(reader), `${tool} ${code} missing ${reader}: ${text}`);
+        assert.ok(!text.includes(disabled), text);
+      }
+    }
+  });
+}

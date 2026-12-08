@@ -4,7 +4,7 @@ import { method } from '@animalabs/mcpl-core';
 import { SlackMcplServer, backscrollBlock } from '../src/server.js';
 import { explainSlackError } from '../src/slack-errors.js';
 import { FULL_GRANT, connectHost, initialize } from './harness.js';
-import { accessTest as test, accessFixture } from './adapterAccessFixture.js';
+import { accessTest as test, accessFixture, accessScopes } from './adapterAccessFixture.js';
 
 // In-process servers read SLACK_SUBSCRIPTIONS_FILE when a mention or a
 // subscription tool reaches subscription state: keep a contributor's own file
@@ -114,4 +114,41 @@ test('a short incomplete backscroll only drops the fetch_history pointer when th
   assert.ok(disabled.endsWith('Backscroll is incomplete; older messages may be missing.\n</backscroll>'), disabled);
   assert.doesNotMatch(disabled, /fetch_history|unavailable/);
   assert.match(backscrollBlock(short, { isDM: false, truncated: true }, true), /Use fetch_history to inspect earlier history\./);
+});
+
+test('uncertain policy DM blames the disabled reader, not send_dm scopes, when DM history is readable', async () => {
+  for (const disabled of [[], ['fetch_history']]) {
+    const f = accessFixture();
+    f.state.conversation = { id: 'D1', is_im: true, is_mpim: false, user: 'U1' };
+    f.web.chat.postMessage = async () => { throw Object.assign(new Error('post timeout'), { code: ErrorCode.RequestError }); };
+    await assert.rejects(f.adapter.sendDM('U1', 'hi'), err => {
+      const text = explainSlackError(err, { tool: 'send_dm', args: { userId: 'U1' }, toolEnabled: name => !disabled.includes(name) });
+      if (disabled.length === 0) {
+        assert.match(text, /check with fetch_history on D1/, 'fixture DM history is readable');
+        return true;
+      }
+      assert.match(text, /^DM D1 was opened: the message may have been sent\./);
+      assert.doesNotMatch(text, /send_dm's scopes|fetch_history/);
+      assert.match(text, /operator has disabled/);
+      assert.match(text, /ask the recipient or whoever runs this host to inspect Slack for this message; do not resend until they confirm it is absent\./);
+      return true;
+    });
+  }
+});
+
+test('an uncertain threaded policy post without the history grant names neither reader when one is disabled', async t => {
+  const main = 'Slack went 10 seconds without answering, or the connection to it failed, so whether the message was posted is unknown. ' +
+    'Check Slack directly, or ask someone in conversation C1 or whoever runs this host to (this bot lacks the history grant fetch_history needs) ' +
+    "before posting again, so it isn't posted twice.";
+  const manual = 'Slack went 10 seconds without answering, or the connection to it failed, so whether the message was posted is unknown. ' +
+    "Check the conversation in Slack (ask someone with access) before posting again, so it isn't posted twice.";
+  for (const disabled of [[], ['fetch_history'], ['fetch_thread']]) {
+    const f = accessFixture({ scopes: accessScopes.filter(s => s !== 'channels:history') });
+    f.web.chat.postMessage = async () => { throw Object.assign(new Error('timeout'), { code: ErrorCode.RequestError }); };
+    const h = connectHost(new SlackMcplServer(f.adapter, { disabledTools: disabled }));
+    t.after(() => h.close());
+    await initialize(h, false);
+    const text = await toolText(h, 'reply_message', { channelId: 'C1', messageId: '100.1', content: 'hi' });
+    assert.ok(text.endsWith(disabled.length === 0 ? main : manual), `${disabled.join(',') || 'none'} disabled: ${text}`);
+  }
 });

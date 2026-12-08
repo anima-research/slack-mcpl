@@ -52,6 +52,17 @@ export const CHANNEL_IDS = "Take it from the message's channelId=, or list_chann
 export const PARENT_IDS =
   "Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in " +
   'fetch_history or fetch_thread results';
+/** The id sources guidance falls back to when the operator disabled a tool its
+ *  usual text names: each read tool still enabled, on its own, so disabling one
+ *  leaves the other named. A thread parent's id is a message's rootTs in
+ *  either read's results; any message's id is in fetch_history's results, and
+ *  a reply's in fetch_thread's. Empty when both are disabled. */
+export function readerIdSources(enabled: (name: string) => boolean, parent: boolean): string {
+  const readers = ['fetch_history', 'fetch_thread'].filter(enabled);
+  if (parent) return readers.length ? `, or a message's rootTs in ${readers.join(' or ')} results` : '';
+  const sources = readers.map(name => name === 'fetch_history' ? "fetch_history's ids" : "fetch_thread's ids for a thread's replies");
+  return sources.length ? `, or take it from ${sources.join(' or ')}` : '';
+}
 /** What an answer this server can't read means for calling again. */
 const UNREADABLE = "Calling again may work; if it fails the same way, this server can't read Slack's answer for this range.";
 
@@ -133,7 +144,7 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
         `${toolHint(CHANNEL_IDS, toolEnabled, "Copy channelId= from an incoming message")}.`,
     );
   }
-  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${toolHint(PARENT_IDS, toolEnabled, 'Copy thread= from a reply, or id= from its parent')}.`);
+  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${toolHint(PARENT_IDS, toolEnabled, `Copy thread= from a reply, or id= from its parent${readerIdSources(toolEnabled, true)}`)}.`);
   const limits = {} as Record<keyof typeof READ_LIMITS, number>;
   for (const [name, bounds] of Object.entries(READ_LIMITS)) {
     const value = args[name] === undefined

@@ -24,10 +24,15 @@
     access-policy refusal, rollback and backscroll) leaves out tools this
     setting disables. Where it can, it names another source instead, such as
     an ID shown in a delivered message, a sending tool's result, or someone
-    with Slack access; such a source may not have the ID needed. Whether a
-    tool counts as disabled here follows this setting, not host grants. With
-    nothing disabled, this guidance reads as before. Static tool descriptions
-    and schemas may still cross-reference disabled tools.
+    with Slack access; for a message or thread-parent ID it also names
+    whichever of `fetch_history` and `fetch_thread` is still enabled. Such a
+    source may not have the ID needed. Under an access policy, an uncertain
+    `send_dm` outcome in a DM whose history the bot's scopes can read says,
+    when `fetch_history` is disabled, that the operator disabled the history
+    read that could confirm it, rather than blaming `send_dm`'s scopes.
+    Whether a tool counts as disabled here follows this setting, not host
+    grants. With nothing disabled, this guidance reads as before. Static tool
+    descriptions and schemas may still cross-reference disabled tools.
   - With `delete_message`, `fetch_history` or `fetch_thread` disabled, a
     rollback that leaves a post or upload comment it can't identify asks
     someone with Slack access to check for each one, naming its conversation

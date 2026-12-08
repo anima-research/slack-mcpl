@@ -37,7 +37,7 @@ import { SlackAccessDenied, SlackAccessInputError, SlackScopeEvidenceError } fro
 import { guidance, toolHint } from './tool-guidance.js';
 import { ErrorCode } from '@slack/web-api';
 import { connectionNeverMade, reactionName, SLACK_FAILED } from './content.js';
-import { NOTHING_RETURNED, PARENT_IDS, TS_FORM } from './history-read.js';
+import { NOTHING_RETURNED, PARENT_IDS, TS_FORM, readerIdSources } from './history-read.js';
 import {
   CALL_SECONDS,
   NoReadableConversations,
@@ -148,7 +148,9 @@ export function explainSlackError(err: unknown, call: SlackCall): string {
     // branch covers every unknown post outcome, including malformed answers.
     return post.historyReadable && enabled('fetch_history')
       ? `DM ${post.channelId} was opened: the message may have been sent. Before retrying, check with fetch_history on ${post.channelId}; do not resend if it arrived. If this host does not offer fetch_history, ask the recipient or whoever runs this host to inspect Slack instead.`
-      : `DM ${post.channelId} was opened: the message may have been sent. No check available with send_dm's scopes can confirm whether it arrived. Before retrying, ask the recipient or whoever runs this host to inspect Slack for this message; do not resend until they confirm it is absent.`;
+      : `DM ${post.channelId} was opened: the message may have been sent. ${post.historyReadable
+        ? "This server's operator has disabled the history read that could confirm whether it arrived."
+        : "No check available with send_dm's scopes can confirm whether it arrived."} Before retrying, ask the recipient or whoever runs this host to inspect Slack for this message; do not resend until they confirm it is absent.`;
   }
   const left = call.tool === 'upload_file' ? fileLeftByUpload(err) : undefined;
   if (left?.policy) {
@@ -282,7 +284,8 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       // channel, so a reply is looked for in its thread.
       // Policy mode knows whether this token could read the history at all.
       const left = postLeftBy(err);
-      const where = left?.policy && left.historyReadable === false
+      const noGrant = left?.policy && left.historyReadable === false;
+      const where = noGrant
         ? `Slack directly, or ask someone in ${conversation} or whoever runs this host to (this bot lacks the history grant fetch_history needs)`
         : !channel
         ? "the DM's history (list_channels shows its id, and fetch_history its messages)"
@@ -290,7 +293,8 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
           ? `fetch_thread for the thread under message ${thread} in ${conversation}`
           : `fetch_history for ${conversation}`;
       const check = hint(where, 'the conversation in Slack (ask someone with access)',
-        !channel ? ['list_channels', 'fetch_history'] : [thread ? 'fetch_thread' : 'fetch_history']);
+        // The no-grant text names fetch_history, so a threaded post checks it too.
+        !channel ? ['list_channels', 'fetch_history'] : thread ? ['fetch_thread', ...(noGrant ? ['fetch_history'] : [])] : ['fetch_history']);
       if (call.tool === 'upload_file') {
         if (policyUploadDetail) return `${cause}${note}.`;
         return (
@@ -423,8 +427,8 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
   if (code === undefined) return !policyUploadDetail && isWrite && failedAccessAdmission(err) ? `${lead}: access could not be verified; no write was attempted. Check the reported cause before retrying.` : undefined;
   const parent = call.tool === 'reply_message' || call.tool === 'fetch_thread' || call.tool === 'upload_file';
   const messageIds = hint(parent ? PARENT_IDS : MESSAGE_IDS, parent
-    ? "Copy a reply's thread=, or a message's own id= when it shows no thread="
-    : "Copy the message's own id= from where it arrived, or its messageId from the original sending tool's result when that result has one");
+    ? `Copy a reply's thread=, or a message's own id= when it shows no thread=${readerIdSources(enabled, true)}`
+    : `Copy the message's own id= from where it arrived, or its messageId from the original sending tool's result when that result has one${readerIdSources(enabled, false)}`);
 
   // channels/publish names no message or thread itself: this server replies in
   // the thread of the last message from the conversation that the host took
@@ -498,7 +502,7 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       return `${lead}: ${ts} isn't a message id, ${TS_FORM}. ${messageIds}.`;
     case 'thread_not_found':
       if (!thread) return undefined;
-      return `${lead}: Slack has no thread under message ${thread} in ${conversation}. ${RECALLED}. ${hint(PARENT_IDS, "Copy thread= from a reply, or id= from the parent message")}.`;
+      return `${lead}: Slack has no thread under message ${thread} in ${conversation}. ${RECALLED}. ${hint(PARENT_IDS, `Copy thread= from a reply, or id= from the parent message${readerIdSources(enabled, true)}`)}.`;
     case 'invalid_ts_latest':
     case 'invalid_ts_oldest': {
       const bound = code === 'invalid_ts_latest' ? 'latest' : 'oldest';
