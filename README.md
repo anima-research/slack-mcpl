@@ -125,7 +125,8 @@ tool descriptions name the configured emoji. If the agent adds it itself,
 success or `already_reacted` adopts the reaction and cancels unsent automatic cleanup and retries, not a removal already sent.
 Failed adds do not adopt. Redelivery cannot recreate cleanup for that message for
 10 minutes in this process only (not across restarts), even if cleanup had already finished. Adding waits for a pending
-ACK add and any in-flight removal.
+ACK add and any in-flight removal. An ACK put on the message once that add has
+gone to Slack starts no cleanup until Slack answers the add.
 
 Removing the configured ACK emoji waits for a pending ACK add; success or
 `no_reaction` retires that message's pending cleanup. If an automatic cleanup already in progress confirms

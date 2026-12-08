@@ -343,10 +343,14 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
   }
   if (err instanceof OutOfCallTime) {
     // Not sent: a call's request goes out only if its timeout fits
-    // (assertRequestFits).
+    // (assertRequestFits). Only the reaction tools can also have waited on
+    // the automatic ACK's add or removal; every other tool keeps main's text.
+    const waited = call.tool === 'add_reaction' || call.tool === 'remove_reaction'
+      ? 'waiting behind earlier calls, on requests, or on background coordination'
+      : 'waiting behind earlier calls or on its own earlier requests';
     return (
       `${lead}: this server gives each call ${CALL_SECONDS} seconds from when it reaches this server, and this one ` +
-      `had used ${err.usedSeconds} of them, waiting behind earlier calls, on requests, or on background coordination, so too ` +
+      `had used ${err.usedSeconds} of them, ${waited}, so too ` +
       // Its own request wasn't sent, but an upload's earlier bytes may have
       // left a file, which is removed before any retry (explainSlackError).
       `few were left to send this request to Slack. It wasn't sent${unshared ? '.' : ', so calling again is safe.'}` +

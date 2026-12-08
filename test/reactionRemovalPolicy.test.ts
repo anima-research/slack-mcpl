@@ -230,27 +230,22 @@ test('policy composition: ACK cleanup held at admission does not remove a reacti
   const f = await fixture({ ack: 'eyes' });
   t.after(() => f.adapter.stop());
   const tick = () => new Promise(resolve => setImmediate(resolve));
-  let adds = 0, releaseExplicit!: () => void;
-  f.web.reactions.add = async () => {
-    if (++adds === 1) await new Promise<void>(r => { releaseExplicit = r; });
-    return {};
-  };
+  f.web.reactions.add = async () => ({});
   const info = f.web.conversations.info;
   let holdInfo = false, releaseInfo: (() => void) | undefined;
   f.web.conversations.info = async (args: Parameters<typeof info>[0]) => {
     if (holdInfo) { holdInfo = false; await new Promise<void>(r => { releaseInfo = r; }); }
     return info(args);
   };
-  const adopting = f.adapter.addReaction('C1', '1.0', 'eyes');
-  for (let i = 0; i < 20 && !releaseExplicit; i++) await tick();
-  assert.ok(releaseExplicit, 'explicit add must be in flight before the ACK entry exists');
   await f.adapter.acknowledge('C1', '1.0');
   holdInfo = true;
   const clearing = f.adapter.clearAck('C1');
   for (let i = 0; i < 20 && !releaseInfo; i++) await tick();
   assert.ok(releaseInfo, 'cleanup must be waiting on its conversation admission');
-  releaseExplicit();
-  await adopting;
+  // An ACK installed during an explicit add now joins that add's reservation,
+  // so no sequence this test can drive confirms an adoption during admission.
+  // Confirm it directly to pin the recheck kept for that case.
+  (f.adapter as unknown as { markAdopted(channelId: string, ts: string): void }).markAdopted('C1', '1.0');
   releaseInfo();
   await clearing;
   await f.adapter.clearAck('C1');

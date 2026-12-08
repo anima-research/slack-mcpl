@@ -1919,6 +1919,9 @@ export class SlackAdapter {
   // Keep redelivery from turning an adopted reaction back into automatic ACK
   // cleanup. Markers expire independently of the retired pending entry.
   private ackAdopted = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+  // Explicit adds of the ACK emoji awaiting Slack, by `${channelId} ${ts}`. An
+  // ACK installed meanwhile joins them, so its cleanup waits for their answer.
+  private ackAdopting = new Map<string, Promise<void>>();
 
   private markAdopted(channelId: string, ts: string): void {
     // An acknowledge() during the add may have installed an entry the caller
@@ -2103,6 +2106,11 @@ export class SlackAdapter {
     if (!pending) this.ackPending.set(channelId, (pending = new Map()));
     const entry: AckEntry = { owner: 'automatic', timer: this.armAck(channelId, ts, ACK_TTL_MS), timerDue: performance.now() + ACK_TTL_MS, added, tries: 0 };
     pending.set(ts, entry);
+    const adopting = this.ackAdopting.get(`${channelId} ${ts}`);
+    if (adopting) {
+      const joined: Promise<void> = adopting.then(() => { if (entry.adopting === joined) entry.adopting = undefined; });
+      entry.adopting = joined;
+    }
     if (!(await added)) this.dropAck(channelId, ts, entry); // not there, so nothing to remove
   }
 
@@ -2559,15 +2567,19 @@ export class SlackAdapter {
         throw err;
       }
     };
-    if (!entry) return add();
+    if (!adopts) return add();
     // Reserve before invoking Slack, not just after waiting for older cleanup.
     const added = Promise.resolve().then(add);
     const adopting = added.then(() => {}, () => {});
-    entry.adopting = adopting;
+    if (entry) entry.adopting = adopting;
+    const key = `${channelId} ${ts}`;
+    const inFlight = Promise.all([this.ackAdopting.get(key), adopting]).then(() => {});
+    this.ackAdopting.set(key, inFlight);
     try {
       await added;
     } finally {
-      if (entry.adopting === adopting) entry.adopting = undefined;
+      if (entry?.adopting === adopting) entry.adopting = undefined;
+      if (this.ackAdopting.get(key) === inFlight) this.ackAdopting.delete(key);
     }
   }
 

@@ -595,11 +595,20 @@ test("a request its call's deadline left no time for says it wasn't sent, and th
   assert.ok(
     text.endsWith(
       `\n\nNothing was posted: this server gives each call ${CALL_SECONDS} seconds from when it reaches this server, and ` +
-        'this one had used 16 of them, waiting behind earlier calls, on requests, or on background coordination, so too few were ' +
+        'this one had used 16 of them, waiting behind earlier calls or on its own earlier requests, so too few were ' +
         "left to send this request to Slack. It wasn't sent, so calling again is safe.",
     ),
     text,
   );
+  // Only the reaction tools can spend call time on the automatic ACK's add or
+  // removal; every other tool keeps main's wording.
+  for (const tool of ['find_user', 'list_channels', 'fetch_history', 'add_reaction', 'remove_reaction']) {
+    const why = explainSlackError(new OutOfCallTime('users.list', 16), { tool, args: { channelId: 'C1', messageId: '1.0', emoji: 'eyes' } });
+    const waited = tool.endsWith('_reaction')
+      ? 'waiting behind earlier calls, on requests, or on background coordination'
+      : 'waiting behind earlier calls or on its own earlier requests';
+    assert.ok(why.includes(`had used 16 of them, ${waited}, so too few were left`), `${tool}: ${why}`);
+  }
   const listing = explainSlackError(new OutOfCallTime('conversations.list', 20), { tool: 'list_channels', args: {} });
   assert.match(
     listing,

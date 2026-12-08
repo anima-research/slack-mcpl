@@ -27,8 +27,8 @@
   cannot recreate cleanup for that message for 10 minutes in this process only,
   not across restarts.
 - Explicit ACK adoption also covers a delivery installing automatic cleanup
-  while the agent's add is in flight: confirmed adoption retires that newly
-  pending cleanup.
+  while the agent's add is in flight: that cleanup waits for Slack's answer to
+  the add. Confirmed adoption retires it; a failed add leaves it pending.
 - Automatic ACK retries run outside the triggering tool call's deadline; unsent
   manual refusals do not consume the cleanup retry budget. A concurrent removal
   already sent before adoption may still land, but its failure will not retry.
@@ -36,8 +36,11 @@
   automatic add, including during shutdown. In-flight removals remain joinable,
   but cannot schedule automatic retries after adoption.
 - A new explicit ACK-emoji add reports "Reaction added"; an already-present
-  ACK reports "ACK adopted" rather than "Nothing changed". Both adopt the ACK;
-  deadline diagnostics include time waiting on background coordination.
+  ACK reports "ACK adopted" rather than "Nothing changed". Both adopt the ACK.
+  When `add_reaction` or `remove_reaction` runs out of call time, its error
+  says the time went to waiting behind earlier calls, on requests, or on
+  background coordination (the automatic ACK's add or removal), not main's
+  "on its own earlier requests". Other tools keep main's wording.
 - An unsent manual ACK removal preserves the existing automatic expiry or retry deadline
   using monotonic time, unaffected by wall-clock adjustments.
 

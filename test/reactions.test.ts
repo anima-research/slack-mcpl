@@ -846,18 +846,19 @@ test('adoption marker is armed only for a confirmed explicit configured ACK emoj
   assert.deepEqual([...markers].map(([channel, messages]) => [channel, [...messages.keys()]]), [['C1', ['1.0']]]);
 });
 
-for (const agentLandsFirst of [false, true]) test(`adoption retires retry of concurrent failed removal (${agentLandsFirst})`, async t => {
+// An ACK installed during an explicit add joins that add's reservation, so no
+// sequence these tests can drive confirms an adoption while a removal of the
+// current entry is in flight. They confirm it directly to pin the guards kept
+// for that case.
+const confirmAdoption = (slack: SlackAdapter) =>
+  (slack as unknown as { markAdopted(channelId: string, ts: string): void }).markAdopted('C1', '1.0');
+
+test('adoption retires retry of concurrent failed removal', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let present = false, adds = 0, removes = 0;
-  let releaseAdd!: () => void, releaseRemove!: () => void;
+  let present = false, removes = 0;
+  let releaseRemove!: () => void;
   const web = { reactions: {
-    add: async () => {
-      if (++adds === 1) {
-        if (agentLandsFirst) present = true;
-        await new Promise<void>(r => { releaseAdd = r; });
-      }
-      present = true;
-    },
+    add: async () => { present = true; },
     remove: async () => {
       removes++;
       await new Promise<void>(r => { releaseRemove = r; });
@@ -866,18 +867,12 @@ for (const agentLandsFirst of [false, true]) test(`adoption retires retry of con
   } } as unknown as SlackWebLike;
   const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
     undefined, undefined, false, 'eyes');
-  const h = connectHost(new SlackMcplServer(slack));
-  t.after(async () => { await h.close(); await slack.stop(); });
-  await initialize(h, false);
-  const adding = call(h, 'add_reaction', args);
-  await flush();
-  assert.ok(releaseAdd);
+  t.after(() => slack.stop());
   await slack.acknowledge('C1', '1.0');
   const clearing = slack.clearAck('C1');
   await flush();
   assert.ok(releaseRemove);
-  releaseAdd();
-  assert.notEqual((await adding).isError, true);
+  confirmAdoption(slack);
   await slack.clearAck('C1');
   assert.equal(removes, 1, 'confirmed adoption blocks another cleanup while removal is in flight');
   releaseRemove();
@@ -893,10 +888,10 @@ for (const agentLandsFirst of [false, true]) test(`adoption retires retry of con
 for (const manual of [false, true]) test(`removal finalizer drops an entry adopted during its removal (manual=${manual})`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let adds = 0, removes = 0;
-  let releaseAdd!: () => void, releaseRemove!: () => void, sent!: () => void;
+  let releaseRemove!: () => void, sent!: () => void;
   const removalSent = new Promise<void>(r => { sent = r; });
   const web = { reactions: {
-    add: async () => { if (++adds === 1) await new Promise<void>(r => { releaseAdd = r; }); },
+    add: async () => { adds++; },
     remove: async () => {
       if (++removes > 1) return;
       sent();
@@ -907,22 +902,68 @@ for (const manual of [false, true]) test(`removal finalizer drops an entry adopt
   const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
     undefined, undefined, false, 'eyes');
   t.after(() => slack.stop());
-  const adopting = slack.addReaction('C1', '1.0', 'eyes');
-  await flush();
-  assert.ok(releaseAdd);
   await slack.acknowledge('C1', '1.0');
   const removing = manual ? assert.rejects(slack.removeReaction('C1', '1.0', 'eyes'), /ratelimited/) : slack.clearAck('C1');
   await removalSent;
-  releaseAdd();
-  await adopting;
+  confirmAdoption(slack);
   releaseRemove();
   await removing;
   // Once the adoption marker expires, a redelivery must install a fresh ACK;
   // a leftover agent-owned entry would suppress it.
   t.mock.timers.tick(10 * 60_000 + 1);
   await slack.acknowledge('C1', '1.0');
-  assert.equal(adds, 3);
+  assert.equal(adds, 2);
 });
+
+for (const outcome of ['applied', 'ratelimited'] as const) {
+  test(`ACK installed during an explicit add with no pending ACK waits for its answer (${outcome})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let present = false, adds = 0, removes = 0;
+    let release!: () => void;
+    const web = { reactions: {
+      add: async () => {
+        if (++adds === 1) {
+          // Slack applies the explicit add but answers late.
+          if (outcome === 'applied') present = true;
+          await new Promise<void>(r => { release = r; });
+          if (outcome === 'ratelimited') throw refusal('ratelimited');
+          return;
+        }
+        if (present) throw refusal('already_reacted');
+        present = true;
+      },
+      remove: async () => { removes++; present = false; },
+    } } as unknown as SlackWebLike;
+    const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
+      undefined, undefined, false, 'eyes');
+    t.after(async () => { release?.(); await slack.stop(); });
+    const adding = Promise.allSettled([slack.addReaction('C1', '1.0', 'eyes')]);
+    await flush();
+    assert.ok(release, 'the explicit add must be awaiting its Slack response');
+    await slack.acknowledge('C1', '1.0');
+    const clearing = slack.clearAck('C1'); // a confirmed post's cleanup
+    await flush();
+    const removesDuringAdd = removes;
+    release();
+    const [result] = await adding;
+    await clearing;
+    assert.equal(removesDuringAdd, 0, 'cleanup must wait for the explicit add');
+    if (outcome === 'applied') {
+      assert.equal(result!.status, 'fulfilled');
+      await slack.clearAck('C1');
+      // The adoption marker now covers a reaction that is still there.
+      await slack.acknowledge('C1', '1.0');
+      t.mock.timers.tick(10 * 60_000 - 1);
+      await flush();
+      assert.deepEqual([adds, removes, present], [2, 0, true], 'cleanup must not remove the adopted reaction');
+    } else {
+      // A failed adoption leaves the ACK's cleanup in place.
+      assert.equal(result!.status, 'rejected');
+      assert.equal(present, false);
+      assert.equal(removes, 1);
+    }
+  });
+}
 
 
 test('manual removal retry does not inherit the expired host deadline', async t => {
@@ -1006,23 +1047,20 @@ for (const shutdown of [false, true]) {
 }
 
 test('adopted entry keeps sent removal joinable and cannot start another automatic cleanup', async t => {
-  let explicit!: () => void, removal!: () => void;
-  let adds = 0, removes = 0;
+  let removal!: () => void;
+  let removes = 0;
   const web = { reactions: {
-    add: async () => { if (++adds === 1) await new Promise<void>(r => { explicit = r; }); },
+    add: async () => {},
     remove: async () => { removes++; await new Promise<void>(r => { removal = r; }); },
   } } as unknown as SlackWebLike;
   const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
     undefined, undefined, false, 'eyes');
   t.after(() => slack.stop());
-  const adopting = slack.addReaction('C1', '1.0', 'eyes');
-  await flush();
   await slack.acknowledge('C1', '1.0');
   const clearing = slack.clearAck('C1');
   await flush();
   assert.ok(removal);
-  explicit();
-  await adopting;
+  confirmAdoption(slack);
   const manual = slack.removeReaction('C1', '1.0', 'eyes');
   await slack.clearAck('C1');
   await flush();
