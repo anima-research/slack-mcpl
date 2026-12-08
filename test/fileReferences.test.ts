@@ -68,6 +68,49 @@ for (const open of [false, true]) {
   });
 }
 
+test('policy history and thread references honour a disabled fetch_attachment', async (t) => {
+  const f = accessFixture();
+  f.state.messages = [message];
+  const h = connectHost(new SlackMcplServer(f.adapter, { disabledTools: ['fetch_attachment'] }));
+  t.after(() => h.close());
+  await initialize(h, false);
+  const tools = await h.host.sendRequest('tools/list', {}) as { tools: { name: string }[] };
+  assert.ok(!tools.tools.some((tool) => tool.name === 'fetch_attachment'));
+  for (const name of ['fetch_history', 'fetch_thread']) {
+    const result = await h.host.sendRequest('tools/call', { name, arguments: { channelId: 'C1', ...(name === 'fetch_thread' ? { threadTs: '1.0' } : {}) } }) as { content: { text: string }[]; isError?: boolean };
+    assert.notEqual(result.isError, true);
+    const attachments: string[] = JSON.parse(result.content[0].text).messages[0].attachments;
+    assert.equal(attachments.length, files.length);
+    for (const note of attachments) {
+      assert.doesNotMatch(note, /fetch_attachment|re-read/);
+      assert.match(note, /content unavailable through this server/);
+    }
+    assert.match(attachments[0], /^note\.txt \(text\/plain\)/);
+    assert.ok(!attachments.join('\n').includes('https://'));
+  }
+  assert.ok(!f.methods().includes('fileInfo'));
+});
+
+test('live policy references and their backscroll honour a disabled fetch_attachment', async (t) => {
+  const f = accessFixture();
+  f.state.messages = [message];
+  f.state.listed = [joined()];
+  const h = connectHost(new SlackMcplServer(f.adapter, { disabledTools: ['fetch_attachment'] }));
+  t.after(() => h.close());
+  await initialize(h, true);
+  await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => h.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
+  await f.emit({ type: 'message', channel: 'C1', channel_type: 'channel', user: 'U1', ts: '2.0', text: '<@UBOT> files', files });
+  await until(() => h.hostSaw.some((r) => r.method === method.PUSH_EVENT), 'file delivery');
+  const params = h.hostSaw.find((r) => r.method === method.PUSH_EVENT)!.params as any;
+  const text = params.payload.content.map((c: { text: string }) => c.text).join('\n');
+  assert.doesNotMatch(text, /fetch_attachment/);
+  assert.match(text, /<backscroll[\s\S]*note\.txt \(text\/plain\) — content unavailable through this server[\s\S]*<\/backscroll>/);
+  assert.match(text, /\[attachments: 4\]\n- note\.txt \(text\/plain\) — content unavailable through this server/);
+  assert.ok(!JSON.stringify(params).includes('https://'));
+  assert.ok(!f.methods().includes('fileInfo'));
+});
+
 test('missing files:read withholds refs without withholding admitted text', async () => {
   const f = accessFixture({ scopes: accessScopes.filter((scope) => scope !== 'files:read') });
   f.state.messages = [message];

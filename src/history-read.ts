@@ -240,7 +240,7 @@ export function historyRecord(m: HistoryMessage, policyAttachments = false, atta
     ...(m.attachments.length > 0
       ? {
           attachments: m.attachments.map((a) =>
-            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — ${attachmentToolEnabled ? 'fetchable via fetch_attachment' : 'attachment URL (content unavailable through this server)'}: ${urlShown(a.url)}` : ''}`,
+            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a, attachmentToolEnabled) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — ${attachmentToolEnabled ? 'fetchable via fetch_attachment' : 'attachment URL (content unavailable through this server)'}: ${urlShown(a.url)}` : ''}`,
           ),
         }
       : {}),

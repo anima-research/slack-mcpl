@@ -176,8 +176,10 @@ export function backscrollLine(m: {
   attachments: Array<PolicyFileRef | { name: string; channelId?: never }>;
   /** Explicit policy rendering; unrelated legacy metadata never selects it. */
   policyAttachments?: boolean;
+  /** False when fetch_attachment is disabled; policy references then omit it. */
+  attachmentToolEnabled?: boolean;
 }): string {
-  const att = m.attachments.length > 0 ? ` [attachments: ${m.attachments.map((a) => m.policyAttachments && isPolicyFileRef(a) ? policyFileNote(a) : nameShown(a.name)).join(', ')}]` : '';
+  const att = m.attachments.length > 0 ? ` [attachments: ${m.attachments.map((a) => m.policyAttachments && isPolicyFileRef(a) ? policyFileNote(a, m.attachmentToolEnabled ?? true) : nameShown(a.name)).join(', ')}]` : '';
   const thread = m.threadTs ? ` thread=${m.threadTs}` : '';
   return `[${m.timestamp.toISOString()}${thread} id=${m.id}] ${nameShown(m.authorName)}${att}: ${senderText(m.content)}`;
 }
@@ -185,7 +187,7 @@ export function backscrollLine(m: {
 /** Context fetched for addressed delivery before any accepted delivery in this conversation. */
 export function backscrollBlock(
   messages: Parameters<typeof backscrollLine>[0][],
-  where: { channelName?: string; isDM: boolean; isGroupDM?: boolean; truncated?: boolean; policyAttachments?: boolean },
+  where: { channelName?: string; isDM: boolean; isGroupDM?: boolean; truncated?: boolean; policyAttachments?: boolean; attachmentToolEnabled?: boolean },
   historyGranted: boolean = false,
 ): string {
   const attrs: string[] = [];
@@ -210,7 +212,7 @@ export function backscrollBlock(
       (historyAvailable ? ' Use fetch_history to inspect earlier history.' : '')] : []),
     '</backscroll>',
   ];
-  const rendered = messages.map(m => where.policyAttachments ? backscrollLine({ ...m, policyAttachments: true }) : backscrollLine(m));
+  const rendered = messages.map(m => where.policyAttachments ? backscrollLine({ ...m, policyAttachments: true, attachmentToolEnabled: where.attachmentToolEnabled }) : backscrollLine(m));
   const complete = [opening(messages.length), ...rendered, ...ending].join('\n');
   if (Buffer.byteLength(complete) <= maxBytes) return complete;
   let bytes = 0;
@@ -1832,7 +1834,7 @@ export class SlackMcplServer {
    *  fetch_attachment when enabled rather than inlined here; otherwise the note marks content unavailable. */
   private attachmentNote(attachments: AttachmentRef[]): string {
     const lines = attachments.map((a) =>
-      this.slack.hasAccessPolicy && isPolicyFileRef(a) ? `- ${policyFileNote(a)}` : `- ${nameShown(a.name)} (${mimeShown(a.mimeType ?? '')})${a.isImage ? ' — image' : ''}, ${this.toolEnabled('fetch_attachment') ? 'fetchable via fetch_attachment' : 'attachment URL (content unavailable through this server)'}: ${urlShown(a.path ?? '')}`,
+      this.slack.hasAccessPolicy && isPolicyFileRef(a) ? `- ${policyFileNote(a, this.toolEnabled('fetch_attachment'))}` : `- ${nameShown(a.name)} (${mimeShown(a.mimeType ?? '')})${a.isImage ? ' — image' : ''}, ${this.toolEnabled('fetch_attachment') ? 'fetchable via fetch_attachment' : 'attachment URL (content unavailable through this server)'}: ${urlShown(a.path ?? '')}`,
     );
     return `[attachments: ${attachments.length}]\n${lines.join('\n')}`;
   }
@@ -2022,6 +2024,7 @@ export class SlackMcplServer {
       blocks.push(backscrollBlock(backscroll, {
         channelName: meta?.name, isDM: msg.isDM, isGroupDM: this.slack.hasAccessPolicy && meta?.policyGroupDm,
         truncated: backscrollTruncated, policyAttachments: this.slack.hasAccessPolicy,
+        attachmentToolEnabled: this.toolEnabled('fetch_attachment'),
       }, this.grant.isFeatureSetActive(HISTORY_FEATURE_SET)));
     }
     // Told with the first message the agent gets from here, addressed or not.

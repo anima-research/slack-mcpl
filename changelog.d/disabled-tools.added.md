@@ -10,7 +10,9 @@
   still reflect tool availability.
 - Attachment, argument, channel-open, member-unsubscribe and error guidance
   omit disabled-tool pointers (static tool descriptions and schemas may still
-  cross-reference them). Refusals explain that nothing ran and
+  cross-reference them). Under an access policy with `fetch_attachment`
+  disabled, file references in history, deliveries and backscroll say only that
+  content is unavailable through this server, without a URL. Refusals explain that nothing ran and
   retries cannot override operator policy. Tool-only MCPL feature sets disappear
   from the manifest and grant declarations when all their tools are disabled.
 - Disabling either `subscribe_channel` or `unsubscribe_channel` also prevents
