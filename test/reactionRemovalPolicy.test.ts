@@ -1,5 +1,6 @@
 import { ownedTest as test } from './adapterAccessFixture.js';
 import assert from 'node:assert/strict';
+import { ErrorCode } from '@slack/web-api';
 import { existsSync } from 'node:fs';
 import { connectHost, fakeSlack, initialize } from './harness.js';
 import { SlackMcplServer } from '../src/server.js';
@@ -212,6 +213,46 @@ test('effect-time policy refusals do not exhaust ACK cleanup attempts', async t 
   }
   assert.equal(checks, 10, 'each removal passes admission but fails the effect check');
   assert.deepEqual(f.reactions, ['add:C1:1.0:eyes']);
-  await f.slack.clearAck('C1');
+  // The whole five-try budget remains: four transient failures, then success.
+  const web = (f.slack as unknown as { web: { reactions: { remove(args: unknown): Promise<void> } } }).web;
+  const remove = web.reactions.remove;
+  let removes = 0;
+  web.reactions.remove = async (args) => {
+    if (++removes < 5) throw Object.assign(new Error('An API error occurred: ratelimited'), { code: ErrorCode.PlatformError, data: { ok: false, error: 'ratelimited' } });
+    return remove(args);
+  };
+  for (let i = 0; i < 6; i++) await f.slack.clearAck('C1');
+  assert.equal(removes, 5);
   assert.deepEqual(f.reactions, ['add:C1:1.0:eyes', 'remove:C1:1.0:eyes']);
+});
+
+test('policy composition: ACK cleanup held at admission does not remove a reaction adopted meanwhile', async t => {
+  const f = await fixture({ ack: 'eyes' });
+  t.after(() => f.adapter.stop());
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  let adds = 0, releaseExplicit!: () => void;
+  f.web.reactions.add = async () => {
+    if (++adds === 1) await new Promise<void>(r => { releaseExplicit = r; });
+    return {};
+  };
+  const info = f.web.conversations.info;
+  let holdInfo = false, releaseInfo: (() => void) | undefined;
+  f.web.conversations.info = async (args: Parameters<typeof info>[0]) => {
+    if (holdInfo) { holdInfo = false; await new Promise<void>(r => { releaseInfo = r; }); }
+    return info(args);
+  };
+  const adopting = f.adapter.addReaction('C1', '1.0', 'eyes');
+  for (let i = 0; i < 20 && !releaseExplicit; i++) await tick();
+  assert.ok(releaseExplicit, 'explicit add must be in flight before the ACK entry exists');
+  await f.adapter.acknowledge('C1', '1.0');
+  holdInfo = true;
+  const clearing = f.adapter.clearAck('C1');
+  for (let i = 0; i < 20 && !releaseInfo; i++) await tick();
+  assert.ok(releaseInfo, 'cleanup must be waiting on its conversation admission');
+  releaseExplicit();
+  await adopting;
+  releaseInfo();
+  await clearing;
+  await f.adapter.clearAck('C1');
+  assert.ok(!f.methods().includes('unreact'), 'cleanup must not remove the adopted reaction');
 });

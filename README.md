@@ -129,9 +129,13 @@ ACK add and any in-flight removal.
 
 Removing the configured ACK emoji waits for a pending ACK add; success or
 `no_reaction` retires that message's pending cleanup. If an automatic cleanup already in progress confirms
-removal (or `no_reaction`) while the tool waits, it returns the same successful
-"Nothing changed: message X has no &lt;emoji&gt; reaction from this bot" without
-another Slack call. If cleanup instead gives up after a failure, the tool makes its own removal attempt and reports Slack's answer.
+removal (or `no_reaction`) while the tool waits, it does not send a second
+`reactions.remove`. Without an access policy it returns the same successful
+"Nothing changed: message X has no &lt;emoji&gt; reaction from this bot" with no
+further Slack call; with one, it first checks admission again (which can call
+Slack, for example `conversations.info`) and reports a refusal as an error.
+That result describes the absence the cleanup confirmed, not a later add. If cleanup instead gives up after a failure, or an explicit add
+adopted the reaction while that removal was in flight, the tool makes its own removal attempt and reports Slack's answer.
 While automatic ACK cleanup is pending, manual removals share its five-attempt budget: transient
 failures retry after one minute; terminal refusals, shutdown and the fifth
 failure retire cleanup. Other emojis and other messages' ACKs are unchanged.
@@ -722,7 +726,9 @@ page ceiling can end a cycle with an explicit incomplete result.
 
 With no access policy, these bounds change the following results from main's;
 other listing, directory and history results keep main's API, tool-text and
-log bytes:
+log bytes, except that `fetch_history`, `fetch_thread` and the adapter's
+`fetchHistory` now include the `reactions`/`reactionsOmitted` fields described
+earlier in this README:
 
 - `list_channels`: when `conversations.list` still offers a next cursor after
   `SLACK_CONVERSATION_PAGE_LIMIT` pages, the rows found so far come back with an

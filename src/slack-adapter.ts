@@ -2146,7 +2146,11 @@ export class SlackAdapter {
     if (entry.owner !== 'automatic' || this.ackPending.get(channelId)?.get(ts) !== entry) return;
     entry.tries++;
     try {
-      if (this.accessPolicy) await this.requireWritableConversation(channelId, 'reactions:write', 'No reaction was removed');
+      if (this.accessPolicy) {
+        await this.requireWritableConversation(channelId, 'reactions:write', 'No reaction was removed');
+        // An explicit add may have adopted the reaction during admission.
+        if (entry.owner !== 'automatic' || this.ackPending.get(channelId)?.get(ts) !== entry) return;
+      }
       await this.web.reactions.remove({ channel: channelId, timestamp: ts, name: this.ackReaction! });
       entry.gone = true;
       this.dropAck(channelId, ts, entry);
@@ -2569,7 +2573,7 @@ export class SlackAdapter {
 
   /** Manual removal shares a pending ACK's ordering and cleanup, but unlike
    *  best-effort ACK cleanup, reports Slack's refusal to the caller. Returns
-   *  false when a joined cleanup confirmed absence, without another API call. */
+   *  false when a joined cleanup confirmed absence, without another reactions.remove. */
   async removeReaction(channelId: string, ts: string, emoji: string): Promise<boolean> {
     // The policy stack is optional on this branch. Admission also applies to
     // callers that only join cleanup and never send another Slack request.

@@ -11,9 +11,12 @@
   message X has no &lt;emoji&gt; reaction from this bot"; removing the ACK emoji
   also retires that message's pending ACK cleanup when it is gone.
   Joining an already-running ACK cleanup that confirms removal or `no_reaction`
-  returns a successful "Nothing changed" without a second Slack call. Joining
-  cleanup that gives up after failure instead makes a fresh removal attempt and
-  reports Slack's answer. Manual ACK removal shares the automatic cleanup's
+  sends no second `reactions.remove`; it returns a successful "Nothing changed"
+  once admission is checked again (with an access policy, that check can call
+  Slack and can refuse). Joining
+  cleanup that gives up after failure, or that an explicit add adopted while its
+  removal was in flight, instead makes a fresh removal attempt and reports
+  Slack's answer. Manual ACK removal shares the automatic cleanup's
   five-attempt budget and terminal-failure rules; concurrent joiners wait for the in-flight
   removal, then may each retry serially after transient failures.
 - When `SLACK_ACK_REACTION` is set, the read and reaction tool descriptions

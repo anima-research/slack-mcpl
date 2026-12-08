@@ -890,6 +890,40 @@ for (const agentLandsFirst of [false, true]) test(`adoption retires retry of con
   assert.equal(present, true);
 });
 
+for (const manual of [false, true]) test(`removal finalizer drops an entry adopted during its removal (manual=${manual})`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let adds = 0, removes = 0;
+  let releaseAdd!: () => void, releaseRemove!: () => void, sent!: () => void;
+  const removalSent = new Promise<void>(r => { sent = r; });
+  const web = { reactions: {
+    add: async () => { if (++adds === 1) await new Promise<void>(r => { releaseAdd = r; }); },
+    remove: async () => {
+      if (++removes > 1) return;
+      sent();
+      await new Promise<void>(r => { releaseRemove = r; });
+      throw refusal('ratelimited');
+    },
+  } } as unknown as SlackWebLike;
+  const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
+    undefined, undefined, false, 'eyes');
+  t.after(() => slack.stop());
+  const adopting = slack.addReaction('C1', '1.0', 'eyes');
+  await flush();
+  assert.ok(releaseAdd);
+  await slack.acknowledge('C1', '1.0');
+  const removing = manual ? assert.rejects(slack.removeReaction('C1', '1.0', 'eyes'), /ratelimited/) : slack.clearAck('C1');
+  await removalSent;
+  releaseAdd();
+  await adopting;
+  releaseRemove();
+  await removing;
+  // Once the adoption marker expires, a redelivery must install a fresh ACK;
+  // a leftover agent-owned entry would suppress it.
+  t.mock.timers.tick(10 * 60_000 + 1);
+  await slack.acknowledge('C1', '1.0');
+  assert.equal(adds, 3);
+});
+
 
 test('manual removal retry does not inherit the expired host deadline', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -900,9 +934,11 @@ test('manual removal retry does not inherit the expired host deadline', async t 
   } });
   t.after(() => f.slack.stop());
   await f.slack.acknowledge('C1', '1.0');
-  await assert.rejects(withCallTime(Date.now(), () => f.slack.removeReaction('C1', '1.0', 'eyes')));
-  t.mock.timers.tick(60_000);
-  await flush();
+  const arrived = Date.now();
+  await assert.rejects(withCallTime(arrived, () => f.slack.removeReaction('C1', '1.0', 'eyes')));
+  // A real timer fires in the context that armed it; mock timers fire in the
+  // ticker's. Tick from the expired call so the retry must detach itself.
+  await withCallTime(arrived, async () => { t.mock.timers.tick(60_000); await flush(); });
   assert.equal(attempts, 2);
 });
 
@@ -913,8 +949,13 @@ test('unsent manual removal does not exhaust automatic cleanup attempts', async 
   await f.slack.acknowledge('C1', '1.0');
   for (let i = 0; i < 5; i++) await assert.rejects(f.slack.removeReaction('C1', '1.0', 'eyes'));
   unsent = false;
+  // The whole five-try budget remains: four transient failures, then success.
+  f.setError('ratelimited');
+  for (let i = 0; i < 4; i++) await f.slack.clearAck('C1');
+  f.setError(undefined);
   await f.slack.clearAck('C1');
-  assert.equal(f.calls.filter(c => c.startsWith('remove:')).length, 6);
+  await f.slack.clearAck('C1');
+  assert.equal(f.calls.filter(c => c.startsWith('remove:')).length, 10);
 });
 
 test('malformed or duplicate reaction users do not establish absence', async t => {
