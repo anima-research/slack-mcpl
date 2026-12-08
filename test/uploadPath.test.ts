@@ -632,9 +632,150 @@ test('unrestricted reads take one of two slots before opening and keep it until 
   assert.equal(await outcome(r.read('/mnt/ok/sixth')), 'safe');
 });
 
-test('real unrestricted reads stalled in libuv: of four started at once two are admitted, and they keep their slots past their timeout until their I/O returns', () => {
+/** fs/promises' open, replaced for one test with `opener`. */
+function replaceOpen(t: any, opener: (path: string) => Promise<unknown>) {
+  const mock = t.mock.method(fsPromises, 'open', opener);
+  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+const turn = () => new Promise((done) => setImmediate(done));
+const settledAs = (read: Promise<Buffer>) => read.then((data) => data.toString(), (error: Error) => error.message);
+/** A file handle that reads 'safe'; `stall` holds each of its `stage` calls
+ *  until released, and `fail` makes them reject as the system would. */
+function handleFor(stage: 'stat' | 'read' | 'close', how: { stall?: (() => void)[]; fail?: boolean } = {}) {
+  const at = async (name: string) => {
+    if (name !== stage) return;
+    if (how.stall) await new Promise<void>((done) => how.stall!.push(done));
+    if (how.fail) throw Object.assign(new Error(`EIO: i/o error, ${name === 'stat' ? 'fstat' : name}`), { code: 'EIO' });
+  };
+  return {
+    closed: 0,
+    async stat() { await at('stat'); return { isFile: () => true, size: 4 }; },
+    async read(data: Buffer, offset: number, length: number) {
+      await at('read');
+      return { bytesRead: offset === 0 && length > 4 ? data.write('safe', offset) : 0 };
+    },
+    async close() { await at('close'); this.closed++; },
+  };
+}
+const IO_FAILED = (what: string) => `Upload path read failed (EIO: i/o error, ${what}). Calling again may work if the ` +
+  `filesystem's fault was brief; if it keeps failing, ${ASK} to check the filesystem the file is on`;
+
+test('the two slots are the thread\'s (per JS isolate): two readers, as two servers would have, share them', async (t) => {
+  const stalls: (() => void)[] = [], opened: string[] = [];
+  replaceOpen(t, async (path: string) => {
+    opened.push(path);
+    if (path.startsWith('/mnt/unresponsive/')) await new Promise<void>((done) => stalls.push(done));
+    return handleFor('stat');
+  });
+  t.after(() => { for (const finish of stalls) finish(); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const first = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => first.close());
+  const second = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => second.close());
+  // The first reader's two stalled reads take both slots: the second reader's
+  // reads are refused before they open anything, within the two's time and
+  // past it.
+  const one = settledAs(first.read('/mnt/unresponsive/one')), two = settledAs(first.read('/mnt/unresponsive/two'));
+  await turn();
+  assert.equal(await settledAs(second.read('/mnt/ok/a')), TOO_MANY);
+  assert.equal(await settledAs(second.read('/mnt/ok/b')), TOO_MANY);
+  t.mock.timers.tick(5000);
+  assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
+  assert.equal(await settledAs(second.read('/mnt/ok/c')), TOO_MANY);
+  assert.deepEqual(opened, ['/mnt/unresponsive/one', '/mnt/unresponsive/two']);
+  // A slot the first reader's read gives back is the second's to take; with
+  // it taken, the first reader is refused in turn.
+  stalls[0]!();
+  await turn();
+  const held = settledAs(second.read('/mnt/unresponsive/three'));
+  await turn();
+  assert.equal(await settledAs(first.read('/mnt/ok/d')), TOO_MANY);
+  stalls[1]!(); stalls[2]!();
+  assert.equal(await held, 'safe');
+  await turn();
+  assert.deepEqual(await Promise.all([settledAs(first.read('/mnt/ok/e')), settledAs(second.read('/mnt/ok/f'))]), ['safe', 'safe']);
+});
+
+for (const stage of ['stat', 'read', 'close'] as const) {
+  test(`an unrestricted read keeps its slot while its ${stage} is pending, past its timeout, and gives it back when it returns or fails`, async (t) => {
+    const stalls: (() => void)[] = [], handles: ReturnType<typeof handleFor>[] = [];
+    replaceOpen(t, async (path: string) => {
+      const handle = handleFor(stage, path.startsWith('/mnt/unresponsive/') ? { stall: stalls }
+        : path.startsWith('/mnt/failing/') ? { fail: true } : {});
+      handles.push(handle);
+      return handle;
+    });
+    t.after(() => { for (const finish of stalls) finish(); });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
+    // Failing at this stage, again and again, gives the slot back each time.
+    const failed = IO_FAILED(stage === 'stat' ? 'fstat' : stage);
+    for (const name of ['one', 'two', 'three']) assert.equal(await settledAs(r.read(`/mnt/failing/${name}`)), failed);
+    assert.deepEqual(handles.map((handle) => handle.closed), stage === 'close' ? [0, 0, 0] : [1, 1, 1]);
+    // Two stalled at this stage hold both slots, in time and past it.
+    const one = settledAs(r.read('/mnt/unresponsive/one')), two = settledAs(r.read('/mnt/unresponsive/two'));
+    await turn();
+    assert.equal(stalls.length, 2);
+    assert.equal(await settledAs(r.read('/mnt/ok/first')), TOO_MANY);
+    t.mock.timers.tick(5000);
+    assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
+    assert.equal(await settledAs(r.read('/mnt/ok/second')), TOO_MANY);
+    // Each gives its slot back only once its I/O, close included, returns.
+    for (const finish of stalls.splice(0)) finish();
+    await turn(); await turn();
+    assert.equal(handles.length, 5);
+    assert.deepEqual(await Promise.all([settledAs(r.read('/mnt/ok/third')), settledAs(r.read('/mnt/ok/fourth'))]), ['safe', 'safe']);
+  });
+}
+
+test('a read whose close returns past its timeout is not joined into another copy of its bytes', async (t) => {
+  // A file that grew past its fstat size, so its bytes are read in chunks
+  // and would be joined after the close.
+  let release!: () => void, reads = 0, closed = 0;
+  const closing = new Promise<void>((done) => { release = done; });
+  replaceOpen(t, async () => ({
+    stat: async () => ({ isFile: () => true, size: 0 }),
+    read: async (data: Buffer, offset: number) => {
+      reads++;
+      return { bytesRead: reads === 1 ? data.write('s', offset) : reads === 2 ? data.write('afe', offset) : 0 };
+    },
+    close: async () => { await closing; closed++; },
+  }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const concat = t.mock.method(Buffer, 'concat');
+  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
+  const late = settledAs(r.read('/mnt/slow-close/report'));
+  await turn();
+  assert.equal(reads, 3);
+  t.mock.timers.tick(5000);
+  assert.equal(await late, timedOut('Upload path read'));
+  release();
+  await turn(); await turn();
+  assert.equal(closed, 1);
+  assert.equal(concat.mock.callCount(), 0);
+  // Its slot came back all the same, and a read in time is joined as before.
+  release = () => {}; reads = 0;
+  assert.equal(await settledAs(r.read('/mnt/slow-close/again')), 'safe');
+  assert.equal(concat.mock.callCount(), 1);
+});
+
+test('an unrestricted open refused for the connector\'s descriptors or memory says so, not that the file is unreadable', async (t) => {
+  let code = 'EMFILE';
+  replaceOpen(t, async () => { throw Object.assign(new Error(`${code}: too many open files`), { code }); });
+  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
+  for (code of ['EMFILE', 'ENFILE', 'ENOMEM']) {
+    assert.equal(await settledAs(r.read('/mnt/reports/report')), `Could not open upload path: ${HOST}`);
+  }
+  for (code of ['ENOENT', 'EACCES']) {
+    assert.match(await settledAs(r.read('/mnt/reports/report')), /^Upload path is unreadable: check that the file exists/);
+  }
+});
+
+test('real unrestricted reads stalled in libuv on two readers in one process: of four started at once two are admitted, and they keep their slots past their timeout until their I/O returns', () => {
   // The child fills libuv's pool with opens of FIFOs no one writes to, so the
-  // reader's own opens wait for real; see uploadPathStallChild.ts.
+  // reader's own opens wait for real; see uploadPathStallChild.ts. Two reads
+  // go to one reader and two to another, as two servers in one thread would
+  // make them: the second reader's are refused, since the slots are the
+  // thread's (per JS isolate) and the first reader holds both.
   const result = childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'test/uploadPathStallChild.ts'], {
     encoding: 'utf8', timeout: 30000, env: { ...process.env, UV_THREADPOOL_SIZE: '4' },
   });
@@ -644,10 +785,10 @@ test('real unrestricted reads stalled in libuv: of four started at once two are 
     started: [{ refused: TOO_MANY }, { refused: TOO_MANY }],
     pendingWhileStalled: [true, true],
     afterTimeout: [{ refused: timeout }, { refused: timeout }],
-    refusedAfterTimeout: { refused: TOO_MANY },
-    outstandingBeforeRelease: 2,
-    outstandingAfterRelease: 0,
-    afterRelease: { read: 'safe' },
+    // Past their timeout, the two keep both slots: every reader, a new one
+    // included, is refused.
+    refusedAfterTimeout: [{ refused: TOO_MANY }, { refused: TOO_MANY }, { refused: TOO_MANY }],
+    bothAfterRelease: [{ read: 'safe' }, { read: 'safe' }],
   });
 });
 
@@ -668,6 +809,48 @@ test('a root moved once the walk has found it is refused, not taken as its own e
   assert.equal(injected, 1);
   assert.equal(existsSync(join(moved, 'nested', 'file')), true);
 });
+
+for (const change of ['moved', 'removed', 'replaced by a symlink', 'replaced by a file'] as const) {
+  test(`a root ${change} since it was pinned is refused as the connector's to fix, not as an unreadable path`, async (t) => {
+    // The worker's walk from / to the root then fails at the root's own
+    // path, which no path the agent gives can change.
+    const h = fixture(t), r = reader(t, h.root), moved = join(h.base, 'moved-root');
+    renameSync(h.root, moved);
+    if (change === 'removed') rmSync(moved, { recursive: true });
+    if (change === 'replaced by a symlink') symlinkSync(moved, h.root);
+    if (change === 'replaced by a file') writeFileSync(h.root, 'not a directory');
+    await assert.rejects(r.read(join(h.root, 'file')), { message: ROOT_CHANGED });
+  });
+}
+
+test('a root whose path is walked but whose directory denies opening stays refused as unreadable', async (t) => {
+  // Only a root the walk can't find is taken as moved: one that is there but
+  // won't open is the reader's unreadable refusal, which says to ask too.
+  const h = fixture(t), r = reader(t, h.root);
+  fs.chmodSync(h.root, 0o311);
+  try {
+    try { closeSync(openSync(h.root, constants.O_RDONLY | constants.O_DIRECTORY)); t.skip('this account opens a 0311 directory anyway'); return; } catch {}
+    await assert.rejects(r.read(join(h.root, 'file')), (error: Error) => {
+      assert.match(error.message, /^Upload path is unreadable, unverifiable or contains a symlink/); return true;
+    });
+  } finally { fs.chmodSync(h.root, 0o755); }
+});
+
+for (const failure of ['OSError(errno.EMFILE, "injected")', 'OSError(errno.ENFILE, "injected")',
+  'OSError(errno.ENOMEM, "injected")', 'MemoryError()']) {
+  test(`a restricted worker out of descriptors or memory (${failure}) is refused as the reader's failure, not the path's`, async (t) => {
+    const h = fixture(t), r = reader(t, h.root), original = childProcess.spawn;
+    const anchor = "    current = opened('/', DIR_FLAGS)\n";
+    let injected = 0;
+    replaceSpawn(t, (executable: string, args: string[], opts: any) => {
+      const source = args[3].replace(anchor, `    raise ${failure}\n`);
+      if (source !== args[3]) injected++;
+      return original(executable, [...args.slice(0, 3), source], opts);
+    });
+    await assert.rejects(r.read(join(h.root, 'file')), { message: `Restricted upload reader failed: ${HOST}` });
+    assert.equal(injected, 1);
+  });
+}
 
 for (const end of ['timer', 'reader close'] as const) {
   test(`a restricted read is refused at its ${end}, while its killed worker has yet to close, and the root stays pinned until it does`, async (t) => {

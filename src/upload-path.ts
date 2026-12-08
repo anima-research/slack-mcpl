@@ -78,15 +78,29 @@ function timedOut(what: string): Error {
     `Calling again may work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} ` +
     'to check the filesystem the file is on');
 }
-/** How many unrestricted reads may have I/O outstanding at once. A read takes
- *  a slot before it opens anything and gives it back only when its I/O, close
- *  included, has returned, even if that is long after its timeout: Node can't
- *  cancel a stalled open or read. Each read waits on one open, stat, read or
- *  close at a time, so holds at most one of libuv's threads (4 by default,
- *  shared with DNS lookups for Slack's requests and all other file I/O), one
- *  descriptor, and buffers of at most maxBytes and one byte. Two leave at
- *  least half the default pool to the rest of the connector. */
+/** How many unrestricted reads may have I/O outstanding at once in this JS
+ *  thread (isolate), counted over every reader and so every server in it: the
+ *  count is this module's, and they all share libuv's one pool. Each
+ *  worker_thread loads its own copy of the module and so gets its own two
+ *  slots, while libuv's pool is the whole process's: a process running servers
+ *  in several workers can have more than two such reads, up to two a thread. A
+ *  limit shared across threads would need a handle from the embedder, such as
+ *  a SharedArrayBuffer passed to each worker: Node offers no state shared by
+ *  every isolate that this module could rely on reaching without one. With
+ *  one thread, as in the CLI, the bound is the process's. A read takes a slot
+ *  before it opens anything and gives it back only when its I/O, close
+ *  included, has returned, even if that is long after its timeout: Node
+ *  can't cancel a stalled open or read.
+ *  Each read waits on one open, stat, read or close at a time, so holds at
+ *  most one of libuv's threads (4 by default, shared with DNS lookups for
+ *  Slack's requests and all other file I/O), one descriptor, and buffers of
+ *  at most maxBytes and one byte. With readers in one thread, two leave at
+ *  least half the default pool to the rest of the process. */
 const READ_SLOTS = 2;
+/** Unrestricted reads in this JS thread whose I/O hasn't returned, timed out
+ *  or not: one count for every PathUploadReader in the thread, never one per
+ *  reader. */
+let readsOutstanding = 0;
 const TOO_MANY_READS = `Upload path read refused: ${READ_SLOTS} earlier path reads are still waiting on the filesystem, ` +
   "the most this connector lets run at once. This is on the connector's side, not the path's. " +
   `Calling again may work once they return; if it keeps being refused, ${ASK} to check the filesystem the files are on`;
@@ -94,6 +108,19 @@ const NOT_ABSOLUTE = `Upload path must be absolute without NUL. ${SAME_PATH}: gi
 const CLOSED = `Path upload reader is closed: the connector is closing or closed. Calling again won't help until whoever runs it starts it again`;
 const COULD_NOT_START = `Could not start restricted upload reader: ${HOST_FAULT}`;
 const READER_FAILED = `Restricted upload reader failed: ${HOST_FAULT}`;
+const UNREADABLE = `Upload path is unreadable: check that the file exists. ${SAME_PATH} unless that changes; ` +
+  `if it exists, ${ASK} to make it readable to the connector's account`;
+/** An open refused for the connector's own descriptors or memory, not the path. */
+const COULD_NOT_OPEN = `Could not open upload path: ${HOST_FAULT}`;
+const RESOURCE_ERRNOS = ['EMFILE', 'ENFILE', 'ENOMEM'];
+/** A stat, read or close of an opened file that the system failed, with the
+ *  system's own message; an error of the reader's own, which has no code, is
+ *  kept as it is. */
+function ioFailed(error: unknown): unknown {
+  if (!(error instanceof Error) || typeof (error as NodeJS.ErrnoException).code !== 'string') return error;
+  return new Error(`Upload path read failed (${error.message}). Calling again may work if the filesystem's fault ` +
+    `was brief; if it keeps failing, ${ASK} to check the filesystem the file is on`);
+}
 const NOT_REGULAR = `Upload path must name a regular file. ${SAME_PATH}: give a regular file, not a directory, device, FIFO or socket`;
 const PYTHON_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
 
@@ -120,13 +147,15 @@ const WORKER_ERRORS: Record<string, string> = {
     'may have been moved or removed while it was read. Calling again may work once it has stopped changing; ' +
     `otherwise give another file, or ${ASK}`,
   NOT_REGULAR,
+  // Out of descriptors or memory: the worker's own fault, not the path's.
+  RESOURCE: READER_FAILED,
   UNREADABLE: 'Upload path is unreadable, unverifiable or contains a symlink: check that the file exists and that ' +
     `no part of its path below the configured directory is a symlink. ${SAME_PATH} unless that changes; ` +
     `if it exists without one, ${ASK} to make it readable to the connector`,
 };
 
 const PYTHON_COMMON = String.raw`
-import os, sys, stat, json
+import os, sys, stat, json, errno
 if sys.version_info < (3, 9) or sys.platform not in ('linux', 'darwin'):
     raise RuntimeError('unsupported platform')
 if os.open not in os.supports_dir_fd or not all(hasattr(os, key) for key in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')):
@@ -186,7 +215,13 @@ try:
         refuse('INVALID')
     current = opened('/', DIR_FLAGS)
     for part in root_parts:
-        current = opened(part, DIR_FLAGS, current)
+        try: current = opened(part, DIR_FLAGS, current)
+        except OSError as error:
+            # The root's own path no longer leads to a directory without a
+            # symlink: the root, or a directory above it, was moved, removed
+            # or replaced since it was pinned. None of that is the path's.
+            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP): refuse('ROOT_CHANGED')
+            raise
     if not same(os.fstat(current), os.fstat(3)): refuse('ROOT_CHANGED')
     # pinned is the root's descriptor path as the kernel spelled it when the
     # root was pinned, not as it is now: a root moved after the walk above
@@ -215,6 +250,8 @@ try:
 except Exception as error:
     code = str(error) if isinstance(error, Refused) else 'UNREADABLE'
     if code not in ('INVALID', 'ROOT_CHANGED', 'OUTSIDE', 'NOT_REGULAR', 'TOO_LARGE'): code = 'UNREADABLE'
+    if isinstance(error, MemoryError) or (isinstance(error, OSError) and error.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)):
+        code = 'RESOURCE'
     sys.stderr.write(code)
     sys.exit(1)
 finally:
@@ -279,8 +316,6 @@ export class PathUploadReader {
   private python?: string;
   private children = new Map<ChildProcess, () => void>();
   private closed = false;
-  /** Unrestricted reads whose I/O hasn't returned, timed out or not. */
-  private readsOutstanding = 0;
 
   constructor(policy: PathUploadConfig) {
     this.policy = validatePathUploadPolicy(policy);
@@ -416,25 +451,24 @@ export class PathUploadReader {
 
   /** Node can't cancel file I/O once started, as on an unresponsive network
    *  filesystem: a read past its time is refused then, and abandoned, its
-   *  file closed when its I/O returns. It holds one of READ_SLOTS from before
-   *  its open until then. */
+   *  file closed when its I/O returns. It holds one of this thread's
+   *  READ_SLOTS from before its open until then. */
   private readUnrestricted(path: string): Promise<Buffer> {
-    if (this.readsOutstanding >= READ_SLOTS) return Promise.reject(new Error(TOO_MANY_READS));
-    this.readsOutstanding++;
+    if (readsOutstanding >= READ_SLOTS) return Promise.reject(new Error(TOO_MANY_READS));
+    readsOutstanding++;
     let late = false;
     return new Promise((resolveRead, reject) => {
       const timeout = setTimeout(() => { late = true; reject(timedOut('Upload path read')); }, READ_TIMEOUT_MS);
       this.readUnrestrictedFile(path, () => late).finally(() => {
         clearTimeout(timeout);
-        this.readsOutstanding--;
+        readsOutstanding--;
       }).then(resolveRead, reject);
     });
   }
 
   private async readUnrestrictedFile(path: string, late: () => boolean): Promise<Buffer> {
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
-      throw new Error(`Upload path is unreadable: check that the file exists. ${SAME_PATH} unless that changes; ` +
-        `if it exists, ${ASK} to make it readable to the connector's account`);
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+      throw new Error(RESOURCE_ERRNOS.includes(error?.code as string) ? COULD_NOT_OPEN : UNREADABLE);
     });
     const abandoned = () => timedOut('Upload path read');
     // A buffer of the size fstat gave and one byte more, to see a file that
@@ -462,7 +496,11 @@ export class PathUploadReader {
         }
       }
       chunks.push(buffer.subarray(0, filled));
-    } finally { await file.close(); }
+    } catch (error) { throw ioFailed(error); }
+    finally { await file.close().catch((error: unknown) => { throw ioFailed(error); }); }
+    // A close that returned past the timeout: no one is waiting for the bytes,
+    // so they aren't joined into another copy of up to maxBytes.
+    if (late()) throw abandoned();
     return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
   }
 }

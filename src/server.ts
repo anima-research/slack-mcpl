@@ -844,6 +844,9 @@ export class SlackMcplServer {
         const channelId = this.requireString(args, 'channelId');
         // An argument given as JSON null is not given, and an optional one
         // given as an empty string names nothing, so it isn't given either.
+        // filename is the exception: optional on a path upload, it is checked
+        // there as inline content's is, so an empty one is refused rather than
+        // left to default to the path's basename.
         // An optional one given as anything but a string is refused, rather
         // than dropped: a messageId given as a number, say, and dropped would
         // put the file in the conversation, not its thread.

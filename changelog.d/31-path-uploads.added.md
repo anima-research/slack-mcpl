@@ -20,8 +20,11 @@
   in its environment. Enable unrestricted mode only where the agent is already
   trusted with those credentials. Both modes bound reads from the opened file
   in bytes, and refuse a read not finished 5 seconds after it started; in
-  unrestricted mode, while two path reads, timed out or not, are still
-  waiting on the filesystem, a new path read is refused until one returns;
+  unrestricted mode, while two path reads in the same JS thread, timed out or
+  not and from any server or reader in it, are still waiting on the
+  filesystem, a new path read in that thread is refused until one returns
+  (the CLI is one thread; a host running servers in several `worker_threads`
+  gets two slots in each, so its process can have more than two);
   optional `maxBytes` sets a per-file cap from 1 byte to 1 GiB, defaulting to
   5 MiB. Inline content keeps its 5 MiB cap. Whole files may occupy multiple
   memory copies; this is not a process-memory or concurrency limit.
@@ -37,6 +40,9 @@
   fix says what to give or check instead, a timed-out read names its 5 s
   limit, and where the operator may be needed (a replaced root, a reader that
   can't start, an unreadable file, a limit to raise) the refusal says to ask
-  whoever runs the connector. None names a configured root or the refused path;
-  an unrestricted read's stat, read or close error still passes through as the
-  system gave it.
+  whoever runs the connector. A root moved, removed or replaced since startup
+  is refused as such, and an open or worker out of descriptors or memory as
+  the connector's fault. None names a configured root or the refused path; an
+  unrestricted read's stat, read or close error gives the system's own
+  message, saying calling again may work if the fault was brief and otherwise
+  to ask whoever runs the connector to check the filesystem.

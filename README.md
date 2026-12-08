@@ -216,14 +216,22 @@ Node can't cancel file I/O it has started, and SIGKILL doesn't end a restricted
 worker until its I/O returns, so a refused read's I/O may still be running: its
 file is closed when that I/O returns, and a restricted reader keeps its roots
 open until its worker has exited. In unrestricted mode at most two path reads
-have file I/O outstanding at once: a read takes one of two slots before it
-opens anything and gives it back only when its I/O, close included, returns,
-even after its timeout. While both are taken, a new path read is refused
-without opening anything, and the refusal says calling again may work once
-they return. Until its I/O returns, each read holds at most one of Node's file
-I/O threads (four by default, shared with the DNS lookups for Slack's
-requests), one descriptor, and buffers of up to `maxBytes` and one byte. How
-large a file can go in practice also depends on the disk and the link to Slack.
+in each JS thread have file I/O outstanding at once, however many servers or
+readers the thread holds: they share Node's one pool of file I/O threads. The
+CLI runs in one thread, so for it the bound is the whole process's. A host that
+runs servers in several `worker_threads` gets two slots in each worker, so its
+process can have more than two such reads, two a thread, against a pool all
+threads share; a limit across threads would need a handle the host passes to
+each worker, which this connector doesn't take. A read
+takes one of the two slots before it opens anything and gives it back only
+when its I/O, close included, returns, even after its timeout. While both are
+taken, a new path read is refused without opening anything, and the refusal
+says calling again may work once they return. Until its I/O returns, each
+read holds at most one of Node's file I/O threads (four by default, shared
+with the DNS lookups for Slack's requests), one descriptor, and buffers of up
+to `maxBytes` and one byte; a read whose close returns past its timeout isn't
+joined into another copy. How large a file can go in practice also depends
+on the disk and the link to Slack.
 
 For an embedded server, the corresponding `SlackMcplServer` option is
 `pathUploads: {mode: 'restricted', directories: ['/srv/reports']}` or
@@ -277,9 +285,14 @@ the agent can fix, such as a path outside the roots, a symlink below one or a
 file past the limit, says what to give or check instead, and a read that timed
 out names its 5 s limit. Where the operator may be needed, as with a replaced
 root, a reader that can't start, a file the connector can't read or a limit to
-raise, the refusal says to ask whoever runs the connector. None names a
-configured root or the refused path. An unrestricted read's stat, read or close
-error is the exception: it passes through as the system gave it.
+raise, the refusal says to ask whoever runs the connector. A root moved,
+removed or replaced since startup is refused as such, not as an unreadable
+path, and an open or worker that ran out of descriptors or memory is refused
+as the connector's fault, which calling again may get past. None names a
+configured root or the refused path. An unrestricted read's stat, read or
+close error is the exception: it gives the system's own message, and says
+calling again may work if the fault was brief and, if it keeps failing, to ask
+whoever runs the connector to check the filesystem.
 
 In **unrestricted** mode, ordinary connector-account permissions determine which
 files can be read. Symlinks to regular files are allowed and there is no

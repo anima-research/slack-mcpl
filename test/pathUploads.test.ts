@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from 'node:fs';
+import fs, {mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
+import fsPromises, {open, readFile} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {SlackAdapter} from '../src/slack-adapter.js';
@@ -8,6 +10,23 @@ import {SlackMcplServer} from '../src/server.js';
 import {MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES} from '../src/content.js';
 import type {PathUploadConfig} from '../src/upload-path.js';
 import {connectHost, initialize, uploadEndpoint} from './harness.js';
+
+/** Counts opens and whole-file reads of `path`, through node:fs and
+ *  node:fs/promises, for the rest of the test; other paths go through. */
+function watchOpens(t: {after(fn: () => unknown): void; mock: any}, path: string): () => number {
+  let count = 0;
+  for (const [module, name] of [[fs, 'open'], [fs, 'openSync'], [fs, 'readFile'], [fs, 'readFileSync'],
+    [fs, 'createReadStream'], [fsPromises, 'open'], [fsPromises, 'readFile']] as const) {
+    const original = (module as any)[name];
+    const mock = t.mock.method(module, name, function (this: unknown, target: unknown, ...rest: unknown[]) {
+      if (String(target) === path) count++;
+      return original.call(this, target, ...rest);
+    });
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  }
+  syncBuiltinESMExports();
+  return () => count;
+}
 
 async function fixture(t: {after(fn: () => unknown): void}, mode?: 'restricted' | 'unrestricted',
   options: {sendChannels?: string[]; disableDms?: boolean; maxBytes?: number} = {}) {
@@ -59,19 +78,31 @@ test('inline-only default retains schema/classes and, as upstream main does, tak
   assert.deepEqual(upload.inputSchema.required, ['channelId', 'filename']);
   assert.deepEqual(upload._meta['mcpl/class'], ['comms']);
   // The inline schema doesn't forbid other properties, and main's handler
-  // never reads path: the inline bytes go, whatever path holds.
+  // never reads path: the inline bytes go, as text or base64, whatever path
+  // holds, and the file path names is never opened.
+  const opened = watchOpens(t, h.path);
+  const base64 = Buffer.from('inline').toString('base64');
   for (const path of [h.path, 42]) {
-    const result = await h.call({filename: 'inline.txt', content: 'inline', path});
-    assert.equal(result.isError, undefined);
+    for (const source of [{content: 'inline'}, {contentBase64: base64}]) {
+      const result = await h.call({filename: 'inline.txt', ...source, path});
+      assert.equal(result.isError, undefined);
+    }
   }
-  assert.deepEqual(h.uploads.map((upload: any) => upload.file.toString()), ['inline', 'inline']);
+  assert.deepEqual(h.uploads.map((upload: any) => upload.file.toString()), ['inline', 'inline', 'inline', 'inline']);
   // Without inline content the call fails as it does on main, for its missing
   // filename, and nothing is read or started.
   const refused = await h.call({path: h.path});
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /filename/);
   assert.doesNotMatch(refused.content[0].text, /synthetic report/);
-  assert.equal(h.started.length, 2);
+  assert.equal(h.started.length, 4);
+  assert.equal(opened(), 0);
+  // The watch itself sees each way of reading the path.
+  for (const read of [() => readFileSync(h.path), () => readFile(h.path), async () => (await open(h.path)).close()]) {
+    const before = opened();
+    await read();
+    assert.ok(opened() > before);
+  }
 });
 
 for (const mode of ['restricted', 'unrestricted'] as const) {
@@ -106,9 +137,16 @@ test('unrestricted mode preserves ordinary absolute parent spellings while restr
 
 test('path cardinality, metadata and empty-file failures have no Slack effect', async t => {
   const h = await fixture(t, 'restricted');
-  for (const args of [{path: h.path, content: 'inline'}, {path: h.path, contentBase64: ''},
-    {path: h.path, filename: ''}, {path: 42}, {path: ''}]) {
-    assert.equal((await h.call(args)).isError, true);
+  const cardinality = 'Nothing was uploaded: pass exactly one of path, content or contentBase64';
+  for (const [args, refusal] of [[{path: h.path, content: 'inline'}, cardinality],
+    [{path: h.path, contentBase64: ''}, cardinality],
+    [{path: h.path, contentBase64: Buffer.from('inline').toString('base64')}, cardinality],
+    [{path: h.path, filename: ''}, /^Nothing was done: filename must be a non-empty string, and this call passed an empty string/],
+    [{path: 42}, 'Nothing was uploaded: path must be a string'], [{path: ''}, cardinality]] as const) {
+    const result = await h.call(args);
+    assert.equal(result.isError, true);
+    if (typeof refusal === 'string') assert.equal(result.content[0].text, refusal);
+    else assert.match(result.content[0].text, refusal);
   }
   // Empty messageId, title and comment count as not given.
   assert.equal((await h.call({path: h.path, messageId: '', title: '', comment: ''})).isError, undefined);
