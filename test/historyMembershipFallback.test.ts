@@ -1387,3 +1387,28 @@ test('list_channels reports its own deadline, not a rate limit, when pins run ou
   assert.doesNotMatch(text, /rate-limited/);
   assert.equal((h.adapter as any).eventAdmissionQueue.length, 0, 'the late slot left the queue');
 });
+
+test('a metadata grant learned while a pin waits drops synthetic rows from the deadline return', async (t) => {
+  const { clock } = await import('../src/clock.js');
+  const { elapse } = await import('./virtualClock.js');
+  const { assertRequestFits } = await import('../src/slack-adapter.js');
+  const pins = Array.from({ length: 24 }, (_, i) => `CPIN${i + 10}`);
+  const h = fixture({ writeChannels: pins, fallback: pins });
+  // The metadata page is bound by the same request-start deadline.
+  h.web.conversations.list = async (args: any) => { h.calls.push({ method: 'list', args }); assertRequestFits('conversations.list', 10000); return { channels: [] }; };
+  const host = connectHost(new SlackMcplServer(h.adapter));
+  t.after(() => host.close());
+  await initialize(host, false);
+  // Another request reports channels:read during the last timely paced wait, which then wakes too late.
+  // Reimplement the virtual clock's own sleep mock: a second mock would outlive this test.
+  (clock.sleep as any).mock.mockImplementation(async (ms: number) => {
+    if (clock.monotonic() === 13200) { await h.reportScopes([...scopes, 'channels:read']); elapse(700); }
+    elapse(ms);
+  });
+  const response = await host.host.sendRequest('tools/call', { name: 'list_channels', arguments: {} }) as any;
+  assert.notEqual(response.isError, true, JSON.stringify(response));
+  assert.ok(h.calls.some(c => c.method === 'scopeRefresh'));
+  assert.deepEqual(JSON.parse(response.content[0].text), []);
+  assert.match(response.content.map((c: any) => c.text).join('\n'), /25-second deadline left no room/);
+  assert.equal(h.calls.some(c => c.method === 'list'), false, 'no late metadata request');
+});

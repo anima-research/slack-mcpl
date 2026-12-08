@@ -1494,6 +1494,8 @@ export class SlackAdapter {
         if (!slot && !waitOut) {
           // As for a paged candidate: return the proven pins, saying why the scan stopped.
           const cooldown = this.admissionCooldownUntil - clock.monotonic();
+          // A metadata grant learned during the wait invalidates synthetic pins, as below.
+          if (this.scopes?.includes('channels:read')) { pinned.length = 0; knownPins.clear(); }
           return { conversations: pinned.filter(info => !this.rejectedPrivatePins.has(info.id) && this.scopes?.includes('channels:history')), leftOut: this.leftOutTypes(),
             ...skipped(), admissionFailures: admissionFailures + failedPins.size + 1,
             admissionStop: cooldown > 0 ? { reason: 'rate_limited', retryAfterSeconds: cooldown / 1000 } : { reason: 'call_deadline' } };
