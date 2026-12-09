@@ -32,8 +32,8 @@ const PAGE_SIZE = 200;
 
 /** The arguments each read tool takes, as its schema in tools.ts lists them. */
 export const READ_ARGUMENTS = {
-  history: ['channelId', 'limit', 'oldest', 'latest', 'cursor', 'maxScanned', 'maxBytes', 'textContains', 'caseSensitive', 'authorIds'],
-  thread: ['channelId', 'threadTs', 'limit', 'oldest', 'latest', 'cursor', 'maxScanned', 'maxBytes'],
+  history: ['channelId', 'limit', 'oldest', 'latest', 'cursor', 'maxScanned', 'maxBytes', 'textContains', 'caseSensitive', 'authorIds', 'reactors'],
+  thread: ['channelId', 'threadTs', 'limit', 'oldest', 'latest', 'cursor', 'maxScanned', 'maxBytes', 'reactors'],
 } as const;
 
 /** How every failure of a read opens, once the read runs. A read can fail
@@ -171,6 +171,10 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
       );
     }
   }
+  if (args.reactors !== undefined && typeof args.reactors !== 'boolean') throw refused('reactors must be a boolean.');
+  // Not part of the query: it changes what each message shows, not which
+  // messages a read covers, so a cursor carries over either way.
+  const reactors = args.reactors === true;
   const query = {
     kind, channelId, threadTs, oldest, latest,
     textContains: args.textContains as string | undefined,
@@ -190,7 +194,7 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
         'the same arguments as the call that gave it.',
     );
   }
-  return { ...limits, ...query, queryHash, at };
+  return { ...limits, ...query, reactors, queryHash, at };
 }
 
 /** A cursor carries the position the next page starts from, history's
@@ -233,6 +237,9 @@ export function historyRecord(m: HistoryMessage, policyAttachments = false) {
     content: m.content,
     ...(m.threadTs ? { threadTs: m.threadTs } : {}),
     rootTs: m.rootTs,
+    ...(m.reactions?.length ? { reactions: m.reactions } : {}),
+    ...(m.reactionsOmitted ? { reactionsOmitted: m.reactionsOmitted } : {}),
+    ...(m.reactionsIncomplete ? { reactionsIncomplete: true } : {}),
     ...(m.replyCount !== undefined ? { replyCount: m.replyCount } : {}),
     ...(m.attachments.length > 0
       ? {

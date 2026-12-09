@@ -573,7 +573,7 @@ test('a later page with more to come but nothing in it stops the read as stalled
 test('arguments are checked before Slack is asked: unknown names, bounds, timestamps, filters and ids', { timeout: 5000 }, async () => {
   const reader = adapter();
   const from = api.calls.length;
-  const historyTakes = 'It takes channelId, limit, oldest, latest, cursor, maxScanned, maxBytes, textContains, caseSensitive, authorIds.';
+  const historyTakes = 'It takes channelId, limit, oldest, latest, cursor, maxScanned, maxBytes, textContains, caseSensitive, authorIds, reactors.';
   const bound = "Take one from fetch_history's ids, or from a message's id=.";
   const authors = "authorIds must contain 1 to 50 Slack user or bot IDs, as a message's authorId or authorBotId gives them, or " +
     "find_user's userId.";
@@ -628,7 +628,7 @@ test('arguments are checked before Slack is asked: unknown names, bounds, timest
   });
   await assert.rejects(reader.readThread('C1', '1.0', { channelId: 'C1', threadTs: '1.0', textContains: 'x' }), {
     message: 'No messages were returned: fetch_thread takes no argument named textContains. It takes channelId, threadTs, ' +
-      'limit, oldest, latest, cursor, maxScanned, maxBytes.',
+      'limit, oldest, latest, cursor, maxScanned, maxBytes, reactors.',
   });
   assert.equal(api.calls.length, from);
 });
