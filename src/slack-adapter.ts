@@ -2602,10 +2602,13 @@ export class SlackAdapter {
     if (policy.hasAccessPolicy) await policy.requireWritableConversation(channelId, 'reactions:write', 'No reaction was removed');
     this.assertWritable(channelId, 'No reaction was removed');
     await this.assertNotDm(channelId, 'No reaction was removed');
-    entry ??= name === this.ackReaction ? this.ackPending.get(channelId)?.get(ts) : undefined;
-    // Cleanup that confirmed absence while the access check waited: nothing
-    // is left to remove, and no second request goes to Slack.
-    if (entry?.gone && entry.owner !== 'agent') return false;
+    // Use the entry pending now: one installed during the access check (a
+    // redelivered mention) replaces the captured one.
+    const current = name === this.ackReaction ? this.ackPending.get(channelId)?.get(ts) : undefined;
+    // Cleanup that confirmed absence while the access check waited, with no
+    // newer ACK since: nothing is left to remove, and no second request goes to Slack.
+    if (entry?.gone && entry.owner !== 'agent' && (!current || current === entry)) return false;
+    entry = current;
     // Let an already-running automatic cleanup finish before the explicit call.
     while (entry?.removing || entry?.adopting) {
       await (entry.removing ?? entry.adopting);
@@ -2689,7 +2692,7 @@ export class SlackAdapter {
         // to differ from Slack's reference.
         ...(at ? { latest: at } : {}),
       }),
-      shape: (messages) => this.shapeHistory(messages, channelId),
+      shape: (messages) => this.shapeHistory(messages, channelId, { reactors: opts.reactors }),
       writable: this.canWrite(channelId),
       stopped: readStop,
     });
@@ -2707,7 +2710,7 @@ export class SlackAdapter {
         channel: channelId, ts: threadTs, limit, inclusive: false,
         ...(at ? { oldest: at } : {}), ...(opts.latest ? { latest: opts.latest } : {}),
       }),
-      shape: (messages) => this.shapeHistory(messages, channelId),
+      shape: (messages) => this.shapeHistory(messages, channelId, { reactors: opts.reactors }),
       writable: this.canWrite(channelId),
       stopped: readStop,
     });
@@ -2732,10 +2735,15 @@ export class SlackAdapter {
       maxPages: this.pagination.backscroll,
       rejectCursorCycles: this.hasAccessPolicy,
     });
-    return { messages: await this.shapeHistory(messages, channelId, 2000, opts.signal), truncated, ...(stopReason ? { stopReason } : {}) };
+    return { messages: await this.shapeHistory(messages, channelId, { maxAppend: 2000, signal: opts.signal }), truncated, ...(stopReason ? { stopReason } : {}) };
   }
 
-  private async shapeHistory(messages: SlackHistoryMessage[], channelId: string, maxAppend = MAX_MESSAGE_TEXT_APPEND, signal?: AbortSignal): Promise<HistoryMessage[]> {
+  /** Reactor lists (`users`, `usersOmitted`, `usersUnknown`) only with
+   *  `reactors`, which only fetch_history and fetch_thread pass; backscroll
+   *  never renders them. */
+  private async shapeHistory(messages: SlackHistoryMessage[], channelId: string,
+    { maxAppend = MAX_MESSAGE_TEXT_APPEND, signal, reactors = false }: { maxAppend?: number; signal?: AbortSignal; reactors?: boolean } = {},
+  ): Promise<HistoryMessage[]> {
     // Supplemental-only mentions never spend the read's call budget or grow
     // the name cache. All delivery paths use an existing name or the raw ID.
     signal?.throwIfAborted();
@@ -2781,7 +2789,7 @@ export class SlackAdapter {
         const consistent = validUsers !== undefined && count !== undefined &&
           new Set(validUsers).size === validUsers.length && count >= validUsers.length;
         return { r, count, users, validUsers, unknown: consistent ? count - validUsers.length : 0,
-          incomplete: ('users' in r && !validUsers) || (validUsers !== undefined && !consistent) };
+          incomplete: ('count' in r && count === undefined) || ('users' in r && !validUsers) || (validUsers !== undefined && !consistent) };
       });
       const reactionsIncomplete = msg.reactions !== undefined &&
         (!Array.isArray(msg.reactions) || reactions.length !== msg.reactions.length || checked.some((c) => c.incomplete));
@@ -2790,6 +2798,8 @@ export class SlackAdapter {
           : users.includes(this.botUserId) ? true
           : count !== undefined && users.length === count && new Set(users).size === count && users.every((u) => typeof u === 'string' && /^[UW][A-Z0-9]+$/.test(u)) ? false
           : undefined;
+        const base = { name: r.name, ...(count !== undefined ? { count } : {}), ...(own !== undefined ? { own } : {}) };
+        if (!reactors) return base;
         const actors = validUsers?.slice(0, 50).map((id) => {
           const name: unknown = this.userNameCache.get(id);
           // Narrow sanitising decision for optional, untrusted reactor decoration:
@@ -2799,7 +2809,7 @@ export class SlackAdapter {
             !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u.test(name);
           return { id, ...(safeName ? { name: name as string } : {}) };
         });
-        return { name: r.name, ...(count !== undefined ? { count } : {}), ...(own !== undefined ? { own } : {}),
+        return { ...base,
           ...(actors ? { users: actors } : {}),
           ...(validUsers && validUsers.length > 50 ? { usersOmitted: validUsers.length - 50 } : {}),
           ...(unknown > 0 ? { usersUnknown: unknown } : {}),

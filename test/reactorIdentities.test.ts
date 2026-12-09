@@ -1,7 +1,6 @@
 /** The output contract is exercised through the production adapter and server over JSON-RPC. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync } from 'node:fs';
 import { SlackAdapter, type SlackWebLike } from '../src/slack-adapter.js';
 import { SlackMcplServer } from '../src/server.js';
 import { connectHost, initialize } from './harness.js';
@@ -29,13 +28,14 @@ async function fixture(t: { after(fn: () => unknown): void }, tool: string,
   await initialize(h, false);
   const read = async (extra: Record<string, unknown> = {}) => {
     const result = await h.host.sendRequest('tools/call', { name: tool,
-      arguments: { channelId: 'C1', ...(tool === 'fetch_thread' ? { threadTs: '1.0' } : {}), ...extra } }) as
+      arguments: { channelId: 'C1', ...(tool === 'fetch_thread' ? { threadTs: '1.0' } : {}), reactors: true, ...extra } }) as
       { isError?: boolean; content: Array<{ text: string }> };
     return { result, text: result.content[0]!.text, value: result.isError ? undefined : JSON.parse(result.content[0]!.text) };
   };
-  return { read, calls, cache: userNameCache };
+  return { read, calls, cache: userNameCache, slack };
 }
 const ids = ['U2', 'W3', 'UBOT'];
+// Unless a test says otherwise, reads below pass reactors: true.
 
 for (const tool of ['fetch_history', 'fetch_thread']) {
   for (const [label, cache, users] of [
@@ -64,7 +64,6 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
     const out = await h.read();
     assert.notEqual(out.result.isError, true);
     assert.equal(/[\u2028\u2029]/u.test(out.text), false, 'ordinary text plus unsafe cached names adds no raw line/paragraph separator');
-    if (process.env.REACTOR_CAPTURE_PATH) appendFileSync(process.env.REACTOR_CAPTURE_PATH, JSON.stringify({ tool, control: 'hostile', text: out.text }) + '\n');
     assert.deepEqual(out.value.messages[0].reactions[0].users, cache.map(([id, name], i) => ({ id, ...(i >= 15 ? { name } : {}) })));
     assert.deepEqual(h.calls, [tool === 'fetch_history' ? 'history' : 'replies']);
   });
@@ -76,11 +75,11 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
     const h = await fixture(t, tool, [{ ts: '1.0', reactions }]);
     const out = await h.read();
     assert.equal(out.value.messages[0].reactionsIncomplete, true);
-    for (const r of out.value.messages[0].reactions) {
-      assert.equal(r.usersUnknown, undefined);
-      assert.ok(r.users, 'valid IDs remain visible, but incomplete is explicit');
-    }
-    assert.deepEqual(out.value.messages[0].reactions.at(-1).users, [{ id: 'U2' }, { id: 'U2' }]);
+    // Valid IDs remain visible, but incomplete is explicit and no usersUnknown is claimed.
+    assert.deepEqual(out.value.messages[0].reactions, [
+      ...badCounts.map((count, i) => ({ name: `bad${i}`, ...(count === 1 ? { count } : {}), users: [{ id: 'U2' }, { id: 'W3' }] })),
+      { name: 'duplicate', count: 4, users: [{ id: 'U2' }, { id: 'U2' }] },
+    ]);
   });
 
   test(`${tool}: malformed users omit the entire list but preserve count and baseline ownership`, async t => {
@@ -118,7 +117,7 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
       const valid = Array.from({ length: 20 }, (_, i) => ({ name: `e${i}`, count: 1, users: ['U1'] }));
       const h = await fixture(t, tool, [{ ts: '1.0', reactions: [...valid, tail] }]);
       const m = (await h.read()).value.messages[0];
-      assert.equal(m.reactions.length, 20);
+      assert.deepEqual(m.reactions, valid.map(({ name }) => ({ name, count: 1, own: false, users: [{ id: 'U1' }] })));
       assert.equal(m.reactionsOmitted, tail === null ? undefined : 1);
       assert.equal(m.reactionsIncomplete, true);
     });
@@ -131,10 +130,11 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
       ...Array.from({ length: 21 }, (_, i) => ({ name: `e${i}`, count: 0, users: [] })),
     ] }]);
     const out = await h.read(); const m = out.value.messages[0];
-    assert.equal(m.reactions.length, 20); assert.equal(m.reactionsOmitted, 2); assert.equal(m.reactionsIncomplete, undefined);
-    assert.deepEqual(m.reactions[0], { name: 'eyes', count: 60, own: true,
-      users: source.slice(0, 50).map(id => ({ id })), usersOmitted: 3, usersUnknown: 7 });
-    assert.deepEqual(m.reactions[1], { name: 'e0', count: 0, own: false, users: [] });
+    assert.equal(m.reactionsOmitted, 2); assert.equal(m.reactionsIncomplete, undefined);
+    assert.deepEqual(m.reactions, [
+      { name: 'eyes', count: 60, own: true, users: source.slice(0, 50).map(id => ({ id })), usersOmitted: 3, usersUnknown: 7 },
+      ...Array.from({ length: 19 }, (_, i) => ({ name: `e${i}`, count: 0, own: false, users: [] })),
+    ]);
   });
 
   test(`${tool}: own false and unknown retain baseline semantics independent of names`, async t => {
@@ -147,8 +147,10 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
     // Without the bot's ID in the list, invalid or duplicate IDs leave own unknown;
     // a listed bot ID still gives own: true (the ['UBOT', 'bad'] malformed-users case above).
     assert.deepEqual(out.value.messages[0].reactions.map((r: any) => r.own), [false, undefined, undefined, true, undefined, undefined]);
-    const unknown = await fixture(t, tool, [{ ts: '1.0', reactions: [{ name: 'e', count: 1, users: ['UBOT'] }] }], [], null);
-    assert.equal((await unknown.read()).value.messages[0].reactions[0].own, undefined);
+    // An unknown bot ID leaves own absent for complete, truncated and malformed lists alike.
+    const unknown = await fixture(t, tool, [{ ts: '1.0', reactions: [{ name: 'e', count: 1, users: ['UBOT'] },
+      { name: 'truncated', count: 2, users: ['U2'] }, { name: 'malformed', count: 1, users: ['bad'] }] }], [], null);
+    assert.deepEqual((await unknown.read()).value.messages[0].reactions.map((r: any) => 'own' in r), [false, false, false]);
   });
 
   for (const reactions of [undefined, []]) {
@@ -161,7 +163,6 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
         pagination: { scanned: 1, matched: 1, returned: 1, pages: 1, scanComplete: true, stopReason: 'exhausted',
           threadRepliesSearched: tool === 'fetch_thread', scope: tool === 'fetch_history' ? 'channel_messages' : 'single_thread' },
       }));
-      if (process.env.REACTOR_CAPTURE_PATH) appendFileSync(process.env.REACTOR_CAPTURE_PATH, JSON.stringify({ tool, control: reactions ? 'empty' : 'absent', text: out.text }) + '\n');
     });
   }
 
@@ -189,4 +190,61 @@ for (const tool of ['fetch_history', 'fetch_thread']) {
     assert.notEqual(recovered.result.isError, true); assert.ok(Buffer.byteLength(recovered.text) <= needed);
     assert.equal(recovered.value.messages[0].reactions[0].users.length, 50);
   });
+
+  test(`${tool}: reactor lists are opt-in; without reactors, reactions keep #57's fields`, async t => {
+    const messages = [
+      { ts: '1.0', text: 'a', reactions: [{ name: 'eyes', count: 3, users: ['U2', 'UBOT'] }, { name: 'dup', count: 2, users: ['U2', 'U2'] }] },
+      { ts: '2.0', text: 'b', reactions: [{ name: 'ok', count: 1, users: ['U2'] }] },
+    ];
+    const h = await fixture(t, tool, messages, [['U2', 'Alice']]);
+    for (const reactors of [undefined, false]) {
+      const out = await h.read({ reactors });
+      assert.notEqual(out.result.isError, true);
+      const m = out.value.messages.find((x: any) => x.id === '1.0');
+      assert.deepEqual(m.reactions, [{ name: 'eyes', count: 3, own: true }, { name: 'dup', count: 2 }]);
+      // The flag describes Slack's data, so it does not depend on reactors.
+      assert.equal(m.reactionsIncomplete, true);
+      assert.equal(/users|Alice/.test(out.text), false);
+    }
+    // reactors is not part of the query a cursor belongs to.
+    const first = await h.read({ reactors: undefined, limit: 1 });
+    assert.ok(first.value.pagination.nextCursor);
+    const next = await h.read({ limit: 1, cursor: first.value.pagination.nextCursor });
+    assert.notEqual(next.result.isError, true, next.text);
+    assert.ok(next.value.messages[0].reactions[0].users);
+    const refused = await h.read({ reactors: 'yes' });
+    assert.equal(refused.result.isError, true);
+    assert.match(refused.text, /reactors must be a boolean/);
+  });
+
+  test(`${tool}: usersOmitted appears past 50 IDs, not at 50`, async t => {
+    const list = (n: number) => Array.from({ length: n }, (_, i) => `U${i}`);
+    const h = await fixture(t, tool, [{ ts: '1.0', reactions: [
+      { name: 'fifty', count: 50, users: list(50) }, { name: 'fiftyone', count: 51, users: list(51) },
+    ] }]);
+    const [fifty, fiftyOne] = (await h.read()).value.messages[0].reactions;
+    assert.deepEqual(fifty, { name: 'fifty', count: 50, own: false, users: list(50).map(id => ({ id })) });
+    assert.equal(fiftyOne.users.length, 50); assert.equal(fiftyOne.usersOmitted, 1);
+  });
+
+  test(`${tool}: the name bound counts UTF-16 units, not code points`, async t => {
+    const h = await fixture(t, tool, [{ ts: '1.0', reactions: [{ name: 'e', count: 2, users: ['U1', 'U2'] }] }],
+      [['U1', '😀'.repeat(40)], ['U2', '😀'.repeat(41)]]);
+    assert.deepEqual((await h.read()).value.messages[0].reactions[0].users, [{ id: 'U1', name: '😀'.repeat(40) }, { id: 'U2' }]);
+  });
+
+  test(`${tool}: an invalid count without users is flagged`, async t => {
+    const h = await fixture(t, tool, [{ ts: '1.0', reactions: [{ name: 'eyes', count: -1 }] }]);
+    const m = (await h.read({ reactors: undefined })).value.messages[0];
+    assert.deepEqual(m.reactions, [{ name: 'eyes' }]);
+    assert.equal(m.reactionsIncomplete, true);
+    const absent = await fixture(t, tool, [{ ts: '1.0', reactions: [{ name: 'eyes' }] }]);
+    assert.equal((await absent.read()).value.messages[0].reactionsIncomplete, undefined, 'an absent count is not malformed');
+  });
 }
+
+test('backscroll builds no reactor lists', async t => {
+  const h = await fixture(t, 'fetch_history', [{ ts: '1.0', text: 'a', reactions: [{ name: 'eyes', count: 2, users: ['U2', 'UBOT'] }] }]);
+  const { messages } = await h.slack.fetchHistory('C1');
+  assert.deepEqual(messages[0]!.reactions, [{ name: 'eyes', count: 2, own: true }]);
+});

@@ -10,7 +10,12 @@ const readProperties = {
   oldest: {type: 'string', description: 'Exclusive lower Slack timestamp bound'},
   latest: {type: 'string', description: 'Exclusive upper Slack timestamp bound'},
   cursor: {type: 'string', description: 'pagination.nextCursor from an earlier call, with the same channel, thread, time bounds and filters'},
+  reactors: {type: 'boolean', default: false, description: 'List who reacted, per reaction (users, usersOmitted, usersUnknown); these count against maxBytes'},
 };
+// README "Reactions" keeps the exact rules.
+const REACTORS = 'reactionsIncomplete: true means some reaction data was malformed or inconsistent. ' +
+  "With reactors: true, each reaction also lists users: [{id, name?}], up to 50 reactor IDs in Slack's order; name is an " +
+  "optional, untrusted cached display name and never proves identity. usersOmitted counts IDs past 50; usersUnknown counts reactors Slack didn't list.";
 
 export interface ToolDefinition {
   name: string;
@@ -180,12 +185,7 @@ export const toolDefinitions: ToolDefinition[] = [
       'and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with ' +
       'the same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
-      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
-      'Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; ' +
-      'names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. ' +
-      'A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. ' +
-      'reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; ' +
-      'it is distinct from usersUnknown, usersOmitted and reactionsOmitted.',
+      `(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ${REACTORS}`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -207,12 +207,7 @@ export const toolDefinitions: ToolDefinition[] = [
       `${PARENT_IDS}. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the ` +
       'same arguments and cursor set to pagination.nextCursor. ' +
       'Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction\'s own is ' +
-      '(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ' +
-      'Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; ' +
-      'names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. ' +
-      'A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. ' +
-      'reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; ' +
-      'it is distinct from usersUnknown, usersOmitted and reactionsOmitted.',
+      `(true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). ${REACTORS}`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,

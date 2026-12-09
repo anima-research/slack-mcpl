@@ -334,7 +334,7 @@
       },
       {
         "name": "fetch_history",
-        "description": "Fetch message history from a Slack conversation, oldest-first. Covers channel-level messages only — replies inside threads are not returned (use fetch_thread for those), so an active thread can look quiet here. Use `oldest`/`latest` (message IDs / ts values) to bound the range. Substring and exact author-ID predicates are ANDed. Check pagination.scanComplete and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; it is distinct from usersUnknown, usersOmitted and reactionsOmitted.",
+        "description": "Fetch message history from a Slack conversation, oldest-first. Covers channel-level messages only — replies inside threads are not returned (use fetch_thread for those), so an active thread can look quiet here. Use `oldest`/`latest` (message IDs / ts values) to bound the range. Substring and exact author-ID predicates are ANDed. Check pagination.scanComplete and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). reactionsIncomplete: true means some reaction data was malformed or inconsistent. With reactors: true, each reaction also lists users: [{id, name?}], up to 50 reactor IDs in Slack's order; name is an optional, untrusted cached display name and never proves identity. usersOmitted counts IDs past 50; usersUnknown counts reactors Slack didn't list.",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
@@ -364,6 +364,11 @@
             "cursor": {
               "type": "string",
               "description": "pagination.nextCursor from an earlier call, with the same channel, thread, time bounds and filters"
+            },
+            "reactors": {
+              "type": "boolean",
+              "default": false,
+              "description": "List who reacted, per reaction (users, usersOmitted, usersUnknown); these count against maxBytes"
             },
             "channelId": {
               "type": "string",
@@ -410,7 +415,7 @@
       },
       {
         "name": "fetch_thread",
-        "description": "Fetch a bounded part of one Slack thread, oldest-first (parent first on a call without oldest or cursor). Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in fetch_history or fetch_thread results. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; it is distinct from usersUnknown, usersOmitted and reactionsOmitted.",
+        "description": "Fetch a bounded part of one Slack thread, oldest-first (parent first on a call without oldest or cursor). Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in fetch_history or fetch_thread results. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). reactionsIncomplete: true means some reaction data was malformed or inconsistent. With reactors: true, each reaction also lists users: [{id, name?}], up to 50 reactor IDs in Slack's order; name is an optional, untrusted cached display name and never proves identity. usersOmitted counts IDs past 50; usersUnknown counts reactors Slack didn't list.",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
@@ -440,6 +445,11 @@
             "cursor": {
               "type": "string",
               "description": "pagination.nextCursor from an earlier call, with the same channel, thread, time bounds and filters"
+            },
+            "reactors": {
+              "type": "boolean",
+              "default": false,
+              "description": "List who reacted, per reaction (users, usersOmitted, usersUnknown); these count against maxBytes"
             },
             "channelId": {
               "type": "string",
@@ -882,7 +892,7 @@
       },
       {
         "name": "fetch_history",
-        "description": "Fetch message history from a Slack conversation, oldest-first. Covers channel-level messages only — replies inside threads are not returned (use fetch_thread for those), so an active thread can look quiet here. Use `oldest`/`latest` (message IDs / ts values) to bound the range. Substring and exact author-ID predicates are ANDed. Check pagination.scanComplete and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; it is distinct from usersUnknown, usersOmitted and reactionsOmitted.",
+        "description": "Fetch message history from a Slack conversation, oldest-first. Covers channel-level messages only — replies inside threads are not returned (use fetch_thread for those), so an active thread can look quiet here. Use `oldest`/`latest` (message IDs / ts values) to bound the range. Substring and exact author-ID predicates are ANDed. Check pagination.scanComplete and stopReason: zero bounded matches does not prove absence. To go on to older messages, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). reactionsIncomplete: true means some reaction data was malformed or inconsistent. With reactors: true, each reaction also lists users: [{id, name?}], up to 50 reactor IDs in Slack's order; name is an optional, untrusted cached display name and never proves identity. usersOmitted counts IDs past 50; usersUnknown counts reactors Slack didn't list.",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
@@ -912,6 +922,11 @@
             "cursor": {
               "type": "string",
               "description": "pagination.nextCursor from an earlier call, with the same channel, thread, time bounds and filters"
+            },
+            "reactors": {
+              "type": "boolean",
+              "default": false,
+              "description": "List who reacted, per reaction (users, usersOmitted, usersUnknown); these count against maxBytes"
             },
             "channelId": {
               "type": "string",
@@ -958,7 +973,7 @@
       },
       {
         "name": "fetch_thread",
-        "description": "Fetch a bounded part of one Slack thread, oldest-first (parent first on a call without oldest or cursor). Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in fetch_history or fetch_thread results. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). Each reaction may include users: [{id, name?}], the first 50 valid Slack-listed actor IDs in Slack order; names are optional safe cached decoration (at most 80 UTF-16 units), never identity or ownership evidence, with no reactor profile lookups. A malformed actor list is omitted in full, not filtered. usersOmitted counts locally capped actor entries; usersUnknown counts actors Slack did not list, only with a valid unique list and consistent safe-integer count. reactionsIncomplete: true signals malformed reaction data, duplicate IDs, or a listed users array with missing/invalid/contradictory count; it is distinct from usersUnknown, usersOmitted and reactionsOmitted.",
+        "description": "Fetch a bounded part of one Slack thread, oldest-first (parent first on a call without oldest or cursor). Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in fetch_history or fetch_thread results. Check pagination.scanComplete and stopReason. To go on to newer replies, call again with the same arguments and cursor set to pagination.nextCursor. Messages may include up to 20 reactions (each with name, available Slack count, and optional own), plus reactionsOmitted for the rest. Each reaction's own is (true when the bot is listed, false when absent from a complete user list, omitted when membership is unknown from truncated or missing data). reactionsIncomplete: true means some reaction data was malformed or inconsistent. With reactors: true, each reaction also lists users: [{id, name?}], up to 50 reactor IDs in Slack's order; name is an optional, untrusted cached display name and never proves identity. usersOmitted counts IDs past 50; usersUnknown counts reactors Slack didn't list.",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
@@ -988,6 +1003,11 @@
             "cursor": {
               "type": "string",
               "description": "pagination.nextCursor from an earlier call, with the same channel, thread, time bounds and filters"
+            },
+            "reactors": {
+              "type": "boolean",
+              "default": false,
+              "description": "List who reacted, per reaction (users, usersOmitted, usersUnknown); these count against maxBytes"
             },
             "channelId": {
               "type": "string",

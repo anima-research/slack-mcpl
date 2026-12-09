@@ -35,8 +35,8 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     assert.notEqual(result.isError, true);
     const message = JSON.parse(result.content[0]!.text).messages[0];
     assert.equal(message.reactions.length, 20);
-    assert.deepEqual(message.reactions[0], { name: 'eyes', count: 7, own: true, users: [{ id: 'UBOT' }, { id: 'U2' }], usersUnknown: 5 });
-    assert.deepEqual(message.reactions[1], { name: 'emoji_0', count: 3, own: false, users: [{ id: 'U2' }, { id: 'U3' }, { id: 'U4' }] });
+    assert.deepEqual(message.reactions[0], { name: 'eyes', count: 7, own: true });
+    assert.deepEqual(message.reactions[1], { name: 'emoji_0', count: 3, own: false });
     assert.equal(message.reactionsOmitted, 3);
     // The invalid entries above are dropped and flagged.
     assert.equal(message.reactionsIncomplete, true);
@@ -226,7 +226,7 @@ for (const botId of [null, '', '   ', 123, {}]) {
     const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, botId as string | null, 'test');
     assert.equal(slack.botUserId, null);
     for (const result of [await slack.readHistory('C1', {}), await slack.readThread('C1', '1.0', {})]) {
-      assert.deepEqual(result.messages[0]!.reactions, [{ name: 'eyes', count: 1, users: [{ id: 'UBOT' }] }]);
+      assert.deepEqual(result.messages[0]!.reactions, [{ name: 'eyes', count: 1 }]);
     }
 });
 }
@@ -368,18 +368,18 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     assert.notEqual(result.isError, true);
     assert.equal(JSON.parse(result.content[0]!.text).messages[0].reactionsIncomplete, true);
     assert.deepEqual(JSON.parse(result.content[0]!.text).messages[0].reactions, [
-      { name: 'own_partial', count: 7, own: true, users: [{ id: 'UBOT' }], usersUnknown: 6 },
-      { name: 'other_complete', count: 1, own: false, users: [{ id: 'U2' }] },
-      { name: 'unknown_partial', count: 2, users: [{ id: 'U2' }], usersUnknown: 1 },
+      { name: 'own_partial', count: 7, own: true },
+      { name: 'other_complete', count: 1, own: false },
+      { name: 'unknown_partial', count: 2 },
       { name: 'unknown_missing', count: 2 },
       { name: 'unknown_string', count: 1 },
       { name: 'unknown_object', count: 1 },
-      { name: 'bad_string_count', users: [{ id: 'U2' }] },
-      { name: 'bad_infinite_count', own: true, users: [{ id: 'UBOT' }] },
+      { name: 'bad_string_count' },
+      { name: 'bad_infinite_count', own: true },
       { name: 'bad_fraction_count' },
       { name: 'bad_negative_count' },
       { name: 'bad_unsafe_count' },
-      { name: 'missing_count', users: [{ id: 'U2' }] },
+      { name: 'missing_count' },
     ]);
   });
   for (const reactions of [null, 'eyes', { length: 1 }, [null, 'eyes', {}, { name: 1 }, { name: '' }, { name: '  ' }]]) {
@@ -400,7 +400,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
 test('read tool descriptions expose reaction fields, cap and unknown ownership', () => {
   for (const name of ['fetch_history', 'fetch_thread']) {
     const description = toolDefinitions.find(t => t.name === name)!.description;
-    for (const term of ['reactions', 'reactionsOmitted', 'reactionsIncomplete', 'own', '20', 'unknown', 'users', 'usersOmitted', 'usersUnknown', '50', '80', 'cached']) assert.ok(description.includes(term));
+    for (const term of ['reactions', 'reactionsOmitted', 'reactionsIncomplete', 'own', '20', 'unknown', 'reactors: true', 'users', 'usersOmitted', 'usersUnknown', '50', 'untrusted']) assert.ok(description.includes(term));
   }
 });
 
@@ -646,7 +646,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     await initialize(h, false);
     const result = await call(h, name, { channelId: 'C1', ...(name === 'fetch_thread' ? { threadTs: '1.0' } : {}) });
     const message = JSON.parse(result.content[0]!.text).messages[0];
-    assert.deepEqual(message.reactions, [{ name: 'eyes', count: 1, own: true, users: [{ id: 'UBOT' }] }]);
+    assert.deepEqual(message.reactions, [{ name: 'eyes', count: 1, own: true }]);
     assert.equal(message.reactionsOmitted, undefined);
   });
 }
@@ -1281,6 +1281,109 @@ for (const authorized of [true, false]) {
   });
 }
 
+// R1-1: an ACK redelivered while a manual removal waits on its access check
+// replaces the entry the removal captured, and the removal acts on the new one.
+for (const variant of ['confirmed', 'retired'] as const) {
+  test(`manual ACK removal uses an ACK installed during its access check (earlier cleanup ${variant})`, async t => {
+    let releaseInfo!: () => void;
+    const info = new Promise<void>(r => { releaseInfo = r; });
+    let releaseAdd!: () => void;
+    const add = new Promise<void>(r => { releaseAdd = r; });
+    let holdInfo = false, holdAdd = false, refuseRemove = false, present = false;
+    const web = {
+      conversations: { info: async () => {
+        if (holdInfo) { holdInfo = false; await info; }
+        return { channel: { id: 'C1', is_im: false, is_mpim: false, is_private: false, is_member: true } };
+      } },
+      reactions: {
+        add: async () => {
+          if (holdAdd) { holdAdd = false; await add; }
+          present = true;
+          return {};
+        },
+        remove: async () => {
+          if (refuseRemove) { refuseRemove = false; throw refusal('message_not_found'); }
+          if (!present) throw refusal('no_reaction');
+          present = false;
+          return {};
+        },
+      },
+    } as unknown as SlackWebLike;
+    const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
+      undefined, undefined, false, 'eyes', ['channels:read', 'reactions:write'],
+      new SlackAccessPolicy(parseAccessPolicy({ writeChannels: ['C1'], dmUsers: [], readJoinedChannels: true })));
+    t.after(async () => { releaseInfo(); releaseAdd(); await slack.stop(); });
+    const pending = (slack as unknown as { ackPending: Map<string, Map<string, unknown>> }).ackPending;
+    await slack.acknowledge('C1', '1.0');
+    assert.equal(present, true);
+    holdInfo = true;
+    const removed = slack.removeReaction('C1', '1.0', 'eyes');
+    await flush();
+    // The first entry ends while the manual call waits: its cleanup confirms
+    // removal, or Slack refuses it for good and the reaction stays.
+    refuseRemove = variant === 'retired';
+    await slack.clearAck('C1', '1.0');
+    assert.equal(present, variant === 'retired');
+    assert.equal(pending.get('C1')?.get('1.0'), undefined, 'the first entry is dropped');
+    // A redelivered mention installs a second entry; its add is still pending.
+    holdAdd = true;
+    const acknowledged = slack.acknowledge('C1', '1.0');
+    await flush();
+    assert.ok(pending.get('C1')?.get('1.0'), 'a second entry is pending');
+    releaseInfo();
+    await flush();
+    releaseAdd();
+    await acknowledged;
+    assert.equal(await removed, true, 'the ACK the second entry added is removed');
+    assert.equal(present, false, 'no ACK is left on the message');
+    assert.equal(pending.get('C1')?.get('1.0'), undefined, 'no cleanup is left pending');
+  });
+}
+
+// R1-7: cleanup that confirmed removal after an adoption doesn't end a manual
+// removal that waited on its access check; the adopted reaction is removed.
+test('manual ACK removal still removes a reaction adopted while cleanup removed it', async t => {
+  let releaseInfo!: () => void;
+  const info = new Promise<void>(r => { releaseInfo = r; });
+  let releaseRemove: (() => void) | undefined;
+  let holdInfo = false, holdRemove = false, present = false;
+  const web = {
+    conversations: { info: async () => {
+      if (holdInfo) { holdInfo = false; await info; }
+      return { channel: { id: 'C1', is_im: false, is_mpim: false, is_private: false, is_member: true } };
+    } },
+    reactions: {
+      add: async () => { present = true; return {}; },
+      remove: async () => {
+        if (holdRemove) { holdRemove = false; await new Promise<void>(r => { releaseRemove = r; }); }
+        if (!present) throw refusal('no_reaction');
+        present = false;
+        return {};
+      },
+    },
+  } as unknown as SlackWebLike;
+  const slack = new SlackAdapter(web, { on() {}, async start() {}, async disconnect() {} }, 'UBOT', 'test',
+    undefined, undefined, false, 'eyes', ['channels:read', 'reactions:write'],
+    new SlackAccessPolicy(parseAccessPolicy({ writeChannels: ['C1'], dmUsers: [], readJoinedChannels: true })));
+  t.after(async () => { releaseInfo(); releaseRemove?.(); await slack.stop(); });
+  await slack.acknowledge('C1', '1.0');
+  holdInfo = true;
+  const removed = slack.removeReaction('C1', '1.0', 'eyes');
+  await flush();
+  holdRemove = true;
+  const clearing = slack.clearAck('C1', '1.0');
+  await flush();
+  assert.ok(releaseRemove, 'cleanup removal is in flight');
+  // The agent's add lands and is confirmed while that removal is in flight.
+  confirmAdoption(slack);
+  releaseRemove!();
+  await clearing;
+  present = true;
+  releaseInfo();
+  assert.equal(await removed, true);
+  assert.equal(present, false, 'the adopted reaction is removed');
+});
+
 for (const name of ['fetch_history', 'fetch_thread']) {
   test(`${name} separates invalid entries from valid reaction overflow`, async t => {
     const h = harness({ historyMessages: [{ ts: '1.0', reactions: [
@@ -1294,7 +1397,7 @@ for (const name of ['fetch_history', 'fetch_thread']) {
     const message = JSON.parse(result.content[0]!.text).messages[0];
     assert.equal(message.reactionsIncomplete, true);
     assert.equal(message.reactions.length, 20);
-    assert.deepEqual(message.reactions[0], { name: 'emoji_0', count: 1, own: true, users: [{ id: 'UBOT' }] });
+    assert.deepEqual(message.reactions[0], { name: 'emoji_0', count: 1, own: true });
     assert.equal(message.reactionsOmitted, 3, 'only valid reactions count as overflow');
   });
 }

@@ -11,10 +11,10 @@ additions (the `remove_reaction` tool and the reaction fields described by
 `fetch_history`/`fetch_thread`), which `d885b862` does not have; a capture
 from `d885b862` will not reproduce it.
 
-Re-pinned again by #70 (reactor identities), which lengthens the
-`fetch_history` and `fetch_thread` descriptions to document `users`,
-`usersOmitted` and `usersUnknown`. Recapturing from #57 alone gives the
-shorter descriptions; run the probe against #70's branch instead.
+Re-pinned again by #70 (reactor identities), which adds the `reactors`
+argument to `fetch_history` and `fetch_thread` and lengthens their
+descriptions to document `reactionsIncomplete`, `users`, `usersOmitted` and
+`usersUnknown`.
 
 To recapture, run the probe on the branch that carries those additions and
 write `JSON.stringify(await legacySurfaceProbe(), null, 2)` plus a newline.
