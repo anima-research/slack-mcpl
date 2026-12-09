@@ -69,7 +69,7 @@ export function startupSettings(
   }
   const disabledTools = [...new Set(list(env.SLACK_DISABLED_TOOLS) ?? [])];
   if (env.SLACK_DISABLED_TOOLS !== undefined && disabledTools.length === 0) {
-    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}; unset it to keep every tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
+    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
   }
   try {
     validateDisabledTools(disabledTools);

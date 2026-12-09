@@ -22,24 +22,12 @@
     only until restart. Mute results say which of these applies.
   - Server-authored guidance (argument, attachment, channel-open, error,
     access-policy refusal, rollback and backscroll) leaves out tools this
-    setting disables. Naming another source instead is best effort: some
-    guidance names an ID shown in a delivered message, a sending tool's
-    result, or someone with Slack access, and some message-ID, thread-parent
-    ID, read-bound (`oldest`, `latest`) and user-ID hints, and Slack's
-    timestamp explanation, also name `fetch_history` or `fetch_thread` when
-    it is still enabled. Not every hint does: with `find_user` disabled, a
-    read's `authorIds` refusals name no read tool. A named source may not have
-    the ID needed. Under an access policy, an uncertain
-    `send_dm` outcome in a DM whose history the bot's scopes can read says,
-    when `fetch_history` is disabled, that the operator disabled the history
-    read that could confirm it, rather than blaming `send_dm`'s scopes.
-    Without an access policy, an uncertain `send_dm` outcome with
-    `list_channels` disabled names `fetch_history` for the opened DM's ID
-    when `fetch_history` is not disabled too; with both disabled it asks
-    someone with Slack access to check.
-    Whether a tool counts as disabled here follows this setting, not host
-    grants. With nothing disabled, this guidance reads as before. Static tool
-    descriptions and schemas may still cross-reference disabled tools.
+    setting disables. Naming another source instead is best effort, and a
+    named source may not have the ID needed; with `find_user` disabled, a
+    read's `authorIds` refusals name no read tool. Whether a tool counts as
+    disabled here follows this setting, not host grants. With nothing
+    disabled, this guidance reads as before. Static tool descriptions and
+    schemas may still cross-reference disabled tools.
   - With `delete_message`, `fetch_history` or `fetch_thread` disabled, a
     rollback that leaves a post or upload comment it can't identify asks
     someone with Slack access to check for each one, naming its conversation
