@@ -1,8 +1,9 @@
 - Operators can set `SLACK_DISABLED_TOOLS` to comma-separated exact tool names
   to hide them from tool listings and refuse direct calls in MCP and MCPL.
   Unset disables no tool; a set value naming no tool, or naming an
-  unknown tool, stops startup with a diagnostic naming the bad value and the
-  valid tool names. Startup logs the effective disabled set (`none` when
+  unknown tool, stops startup with a diagnostic naming the valid tool names
+  and, without an access policy, the bad value (with one, the value is
+  omitted). Startup logs the effective disabled set (`none` when
   unset). Every `tools/call` is affected, whoever sends it; refusals explain
   that nothing ran and that retrying cannot override operator policy.
   Server-initiated Slack operations and non-tool host protocol requests
