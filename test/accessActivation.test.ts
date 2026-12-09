@@ -92,6 +92,9 @@ for (const [extra, expected] of [
   [{ SLACK_SEND_CHANNELS: '' }, /^SLACK_SEND_CHANNELS is set but names no conversation; unset it to remove this additional write restriction$/],
   [{ SLACK_DISABLE_DMS: 'xoxb-pasted-secret' }, /^SLACK_DISABLE_DMS must be true or false; value omitted$/],
   [{ SLACK_SUBSCRIBE_MEMBER_CHANNELS: 'xoxb-pasted-secret' }, /^SLACK_SUBSCRIBE_MEMBER_CHANNELS must be true or false; value omitted$/],
+  [{ SLACK_DISABLED_TOOLS: 'xoxb-pasted-secret' }, /^SLACK_DISABLED_TOOLS names an unknown tool; value omitted; tools are [a-z_, ]+$/],
+  [{ SLACK_DISABLED_TOOLS: 'send_message,"; tools are xoxb-pasted-secret' }, /^SLACK_DISABLED_TOOLS names an unknown tool; value omitted; tools are [a-z_, ]+$/],
+  [{ SLACK_DISABLED_TOOLS: ' , ' }, /^SLACK_DISABLED_TOOLS is set but names no tool; value omitted; unset it so this setting disables no tool; tools are [a-z_, ]+$/],
 ] as const) {
   test('policy mode refuses invalid legacy restriction ' + JSON.stringify(extra), () => {
     const result = start(JSON.stringify(policy), extra);

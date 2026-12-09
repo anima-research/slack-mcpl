@@ -69,12 +69,13 @@ export function startupSettings(
   }
   const disabledTools = [...new Set(list(env.SLACK_DISABLED_TOOLS) ?? [])];
   if (env.SLACK_DISABLED_TOOLS !== undefined && disabledTools.length === 0) {
-    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
+    // With a policy, refusals never echo values (as for the switches below).
+    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool${accessPolicy ? '; value omitted' : `: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}`}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
   }
   try {
     validateDisabledTools(disabledTools);
   } catch (err) {
-    return { refusal: (err as Error).message };
+    return { refusal: accessPolicy ? (err as Error).message.replace(/: ".*"; tools are /s, '; value omitted; tools are ') : (err as Error).message };
   }
   let disableDms: boolean;
   let subscribeMemberChannels: boolean;
