@@ -30,7 +30,7 @@
  *   SLACK_SUBSCRIPTIONS_FILE - Optional: JSON file persisting ambient-channel
  *                       subscriptions across restarts
  *   SLACK_PATH_UPLOADS - Optional: explicit JSON policy for local path inputs:
- *                       restricted directories or trusted unrestricted mode
+ *                       the restricted directories they may be read from
  *   SLACK_BACKSCROLL_LIMIT   - Optional: messages fetched for addressed delivery
  *                       before any accepted delivery in that conversation (default 50)
  */

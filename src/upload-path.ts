@@ -1,14 +1,31 @@
 import { constants, openSync, closeSync, fstatSync, realpathSync } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from './content.js';
 
-type PathUploadMode = { mode: 'restricted'; directories: string[] } | { mode: 'unrestricted' };
-/** The operator's configuration: `maxBytes` defaults to MAX_ATTACHMENT_BYTES. */
-export type PathUploadConfig = PathUploadMode & { maxBytes?: number };
+/** The operator's configuration: `maxBytes` defaults to MAX_ATTACHMENT_BYTES,
+ *  and without `python` the interpreter is looked for in PYTHON_PATH's fixed
+ *  locations. Restricted directories are the only mode. */
+export type PathUploadConfig = { mode: 'restricted'; directories: readonly string[]; maxBytes?: number; python?: string };
 /** A validated policy, with its byte limit always present. */
-export type PathUploadPolicy = PathUploadMode & { maxBytes: number };
+export type PathUploadPolicy = PathUploadConfig & { maxBytes: number };
+
+/** A refusal whose constant message is safe to show the operator as it is:
+ *  it names no configured value. */
+export class PathUploadRefusal extends Error {}
+
+/** Unrestricted mode was removed: on a Slack connector, whoever can put text
+ *  in front of the agent could have it upload any file the connector's
+ *  account can read, the connector's own tokens included. Refused by name,
+ *  never read as inline-only or as another mode. */
+export const UNRESTRICTED_REMOVED = 'Path upload mode "unrestricted" is no longer supported: it let anyone who can ' +
+  "address the agent in Slack upload any file the connector's account can read, the connector's own Slack tokens " +
+  'included. Configure {"mode":"restricted","directories":[...]} with only the directories to share, ' +
+  'or remove the path upload policy for inline-only uploads';
+/** A root at / or in /proc holds the connector's own environment, its Slack
+ *  tokens among it, under /proc/<pid>/environ. */
+export const ROOT_REFUSED = 'Path upload directories cannot be / or under /proc: those hold the connector\'s own ' +
+  'environment, its Slack tokens included. Configure only the directories to share';
 
 /** `bytes` in MiB, for messages and the tool's description. */
 export function mebibytes(bytes: number): string {
@@ -17,23 +34,30 @@ export function mebibytes(bytes: number): string {
 }
 
 /** Configuration is explicit, copied and frozen; an empty restriction must not
- * accidentally enable access to the whole filesystem. `maxBytes` is optional in
- * both modes: a whole number of bytes from 1 to SLACK_MAX_FILE_BYTES, Slack's
- * own per-file limit, MAX_ATTACHMENT_BYTES when absent. Any other key is
+ * accidentally enable access to the whole filesystem. `mode` must be
+ * `restricted`; `unrestricted`, which earlier versions of this change took,
+ * is refused with UNRESTRICTED_REMOVED. `maxBytes` is optional: a whole number
+ * of bytes from 1 to SLACK_MAX_FILE_BYTES, Slack's own per-file limit,
+ * MAX_ATTACHMENT_BYTES when absent. `python` is optional: an absolute path to
+ * the interpreter to use instead of the fixed locations. Any other key is
  * refused. */
 export function validatePathUploadPolicy(value: unknown): PathUploadPolicy {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid path upload policy');
   const config = value as Record<string, unknown>;
+  if (config.mode === 'unrestricted') throw new PathUploadRefusal(UNRESTRICTED_REMOVED);
   const keys = Reflect.ownKeys(config);
-  const allowed = config.mode === 'restricted' ? ['mode', 'directories', 'maxBytes']
-    : config.mode === 'unrestricted' ? ['mode', 'maxBytes'] : undefined;
-  if (!allowed || (config.mode === 'restricted' && (!keys.includes('directories')
+  const allowed = ['mode', 'directories', 'maxBytes', 'python'];
+  const absolute = (path: unknown) => typeof path === 'string' && isAbsolute(path) && !path.includes('\0');
+  if (config.mode !== 'restricted' || !keys.includes('directories')
       || !Array.isArray(config.directories) || config.directories.length === 0
-      || !config.directories.every((path) => typeof path === 'string' && isAbsolute(path) && !path.includes('\0'))))) {
-    throw new Error('Path uploads require unrestricted mode or restricted mode with nonempty absolute directories');
+      || !config.directories.every(absolute)) {
+    throw new Error('Path uploads require restricted mode with nonempty absolute directories');
   }
   if (!keys.every((key) => typeof key === 'string' && allowed.includes(key))) {
-    throw new Error(`In ${config.mode} mode, a path upload policy takes no key but ${allowed.join(", ")}`);
+    throw new Error(`A path upload policy takes no key but ${allowed.join(', ')}`);
+  }
+  if (keys.includes('python') && !absolute(config.python)) {
+    throw new Error('Path upload python must be an absolute path to a Python 3.9+ interpreter');
   }
   let maxBytes = MAX_ATTACHMENT_BYTES;
   if (keys.includes('maxBytes')) {
@@ -44,10 +68,10 @@ export function validatePathUploadPolicy(value: unknown): PathUploadPolicy {
     }
     maxBytes = limit;
   }
-  if (config.mode === 'unrestricted') return Object.freeze({ mode: 'unrestricted', maxBytes });
   const directories = [...config.directories as string[]];
   Object.freeze(directories);
-  return Object.freeze({ mode: 'restricted', directories, maxBytes });
+  return Object.freeze({ mode: 'restricted', directories, maxBytes,
+    ...(keys.includes('python') ? { python: config.python as string } : {}) });
 }
 
 // Each refusal says whether calling again can help. What the agent can't
@@ -66,76 +90,27 @@ function tooLarge(limit: number): Error {
 }
 
 const REQUEST_LIMIT = 64 * 1024;
-/** How much more an unrestricted read takes at a time once a file has grown
- *  past the size fstat gave. */
-const GROWTH_CHUNK = 64 * 1024;
 const STDERR_LIMIT = 1024;
-/** How long a path read has in either mode, and each Python probe at startup. */
+/** How long a path read has, and each Python probe at startup. */
 const READ_TIMEOUT_MS = 5000;
-/** A read not finished within READ_TIMEOUT_MS, in either mode. */
-function timedOut(what: string): Error {
-  return new Error(`${what} timed out: the read didn't finish within its ${READ_TIMEOUT_MS / 1000} s limit. ` +
-    `Calling again may work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} ` +
-    'to check the filesystem the file is on');
-}
-/** How many unrestricted reads may have I/O outstanding at once in this JS
- *  thread (isolate), counted over every reader and so every server in it: the
- *  count is this module's, and they all share libuv's one pool. Each
- *  worker_thread loads its own copy of the module and so gets its own two
- *  slots, while libuv's pool is the whole process's: a process running servers
- *  in several workers can have more than two such reads, up to two a thread. A
- *  limit shared across threads would need a handle from the embedder, such as
- *  a SharedArrayBuffer passed to each worker: Node offers no state shared by
- *  every isolate that this module could rely on reaching without one. With
- *  one thread, as in the CLI, the bound is the process's. A read takes a slot
- *  before it opens anything and gives it back only when its I/O, close
- *  included, has returned, even if that is long after its timeout: Node
- *  can't cancel a stalled open or read.
- *  Each read waits on one open, stat, read or close at a time, so holds at
- *  most one of libuv's threads (4 by default, shared with DNS lookups for
- *  Slack's requests and all other file I/O), one descriptor, and buffers of
- *  at most maxBytes and one byte. With readers in one thread, two leave at
- *  least half the default pool to the rest of the process. */
-const READ_SLOTS = 2;
-/** Unrestricted reads in this JS thread whose I/O hasn't returned, timed out
- *  or not: one count for every PathUploadReader in the thread, never one per
- *  reader. */
-let readsOutstanding = 0;
-const TOO_MANY_READS = `Upload path read refused: ${READ_SLOTS} earlier path reads are still waiting on the filesystem, ` +
-  "the most this connector lets run at once. This is on the connector's side, not the path's. " +
-  `Calling again may work once they return; if it keeps being refused, ${ASK} to check the filesystem the files are on`;
+/** A read not finished within READ_TIMEOUT_MS. */
+const TIMED_OUT = `Restricted upload read timed out: the read didn't finish within its ${READ_TIMEOUT_MS / 1000} s limit. ` +
+  `Calling again may work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} ` +
+  'to check the filesystem the file is on';
 const NOT_ABSOLUTE = `Upload path must be absolute without NUL. ${SAME_PATH}: give the file's full path, starting with /`;
 const CLOSED = `Path upload reader is closed: the connector is closing or closed. Calling again won't help until whoever runs it starts it again`;
 const COULD_NOT_START = `Could not start restricted upload reader: ${HOST_FAULT}`;
 const READER_FAILED = `Restricted upload reader failed: ${HOST_FAULT}`;
-const UNREADABLE = `Upload path is unreadable: check that the file exists. ${SAME_PATH} unless that changes; ` +
-  `if it exists, ${ASK} to make it readable to the connector's account`;
-/** An open refused for the connector's own descriptors or memory, not the path. */
-const COULD_NOT_OPEN = `Could not open upload path: ${HOST_FAULT}`;
-const RESOURCE_ERRNOS = ['EMFILE', 'ENFILE', 'ENOMEM'];
-/** A stat, read or close of an opened file that the system failed, with the
- *  system's own message; an error of the reader's own, which has no code, is
- *  kept as it is. */
-function ioFailed(error: unknown): unknown {
-  if (!(error instanceof Error) || typeof (error as NodeJS.ErrnoException).code !== 'string') return error;
-  return new Error(`Upload path read failed (${error.message}). Calling again may work if the filesystem's fault ` +
-    `was brief; if it keeps failing, ${ASK} to check the filesystem the file is on`);
-}
 const NOT_REGULAR = `Upload path must name a regular file. ${SAME_PATH}: give a regular file, not a directory, device, FIFO or socket`;
 const PYTHON_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
 
-/** Where restricted mode looks for python3, in order: the fixed install
- *  locations, then each directory on the connector's own PATH not among them.
- *  An empty or relative PATH entry, which would name the working directory, is
- *  passed over. */
-function pythonCandidates(): string[] {
-  const dirs = PYTHON_PATH.split(':');
-  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(entry) || entry.includes('\0')) continue;
-    const dir = resolve(entry);
-    if (!dirs.includes(dir)) dirs.push(dir);
-  }
-  return dirs.map((dir) => join(dir, 'python3'));
+/** Where the reader looks for Python, in order: only the policy's `python`
+ *  when it names one, and otherwise python3 in each fixed install location.
+ *  Never the connector's own PATH: whichever interpreter passes the probe
+ *  produces every read's bytes, so it is one the operator chose or a system
+ *  location, not whatever a writable PATH directory holds. */
+function pythonCandidates(python?: string): string[] {
+  return python === undefined ? PYTHON_PATH.split(':').map((dir) => join(dir, 'python3')) : [python];
 }
 const WORKER_ERRORS: Record<string, string> = {
   // The parent sends only paths the worker takes; one it refuses is the
@@ -207,12 +182,19 @@ try:
     if len(raw) > REQUEST_LIMIT: refuse('INVALID')
     request = json.loads(raw)
     canonical, pinned, parts, LIMIT = request['root'], request['pinned'], request['parts'], request['limit']
+    alias = request.get('alias')
     if type(LIMIT) is not int or LIMIT < 1 or LIMIT > MAX_LIMIT: refuse('INVALID')
     if not all(isinstance(path, str) and path.startswith('/') and '\0' not in path for path in (canonical, pinned)):
         refuse('INVALID')
+    if alias is not None and not (isinstance(alias, str) and alias.startswith('/') and '\0' not in alias): refuse('INVALID')
     root_parts = [part for part in canonical.split('/') if part]
     if not all(valid(part) for part in root_parts) or not isinstance(parts, list) or not parts or not all(valid(part) for part in parts):
         refuse('INVALID')
+    # The path was given through a configured alias, resolved once at startup.
+    # If the alias now leads elsewhere, the path names another file than the
+    # one below the pinned root: refuse, rather than send the old target's.
+    # A staleness check, not containment: the walk below is what contains.
+    if alias is not None and os.path.realpath(alias) != canonical: refuse('ROOT_CHANGED')
     current = opened('/', DIR_FLAGS)
     for part in root_parts:
         try: current = opened(part, DIR_FLAGS, current)
@@ -324,33 +306,35 @@ export class PathUploadReader {
       throw new Error('Path uploads require supported POSIX directory and no-follow flags');
     }
     try {
-      if (this.policy.mode === 'restricted') {
-        // Each candidate in turn, never the working directory, until a
-        // python3 passes the probe: one too old earlier on the list doesn't
-        // hide a supported one later.
-        for (const candidate of pythonCandidates()) {
-          this.python = probePython(candidate);
-          if (this.python) break;
-        }
-        if (!this.python) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
-        for (const directory of this.policy.directories) {
-          const alias = resolve(directory);
-          const canonical = realpathSync(alias);
-          // The worker opens every directory from / down to the root for
-          // reading, so each must open that way, not only be searchable.
-          for (let ancestor = dirname(canonical); ; ancestor = dirname(ancestor)) {
-            closeSync(openSync(ancestor, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
-            if (ancestor === '/') break;
-          }
-          const fd = openSync(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-          const root = { alias, canonical, kernel: '', fd };
-          this.roots.push(root);
-          if (!fstatSync(fd).isDirectory()) throw new Error('Upload root must be a directory');
-          root.kernel = kernelRootPath(this.python, canonical, fd);
-        }
+      // Each candidate in turn, never the working directory, until a
+      // python3 passes the probe: one too old earlier on the list doesn't
+      // hide a supported one later.
+      for (const candidate of pythonCandidates(this.policy.python)) {
+        this.python = probePython(candidate);
+        if (this.python) break;
       }
-    } catch {
+      if (!this.python) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
+      for (const directory of this.policy.directories) {
+        const alias = resolve(directory);
+        const canonical = realpathSync(alias);
+        // A root of / reaches /proc/<pid>/environ: a plain directory, not a
+        // symlink as /proc/self is, so the walk below the root takes it.
+        if (canonical === '/' || canonical === '/proc' || canonical.startsWith('/proc/')) throw new PathUploadRefusal(ROOT_REFUSED);
+        // The worker opens every directory from / down to the root for
+        // reading, so each must open that way, not only be searchable.
+        for (let ancestor = dirname(canonical); ; ancestor = dirname(ancestor)) {
+          closeSync(openSync(ancestor, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
+          if (ancestor === '/') break;
+        }
+        const fd = openSync(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        const root = { alias, canonical, kernel: '', fd };
+        this.roots.push(root);
+        if (!fstatSync(fd).isDirectory()) throw new Error('Upload root must be a directory');
+        root.kernel = kernelRootPath(this.python, canonical, fd);
+      }
+    } catch (error) {
       this.close();
+      if (error instanceof PathUploadRefusal) throw error;
       throw new Error('Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots');
     }
   }
@@ -360,7 +344,6 @@ export class PathUploadReader {
     if (typeof absolutePath !== 'string' || !isAbsolute(absolutePath) || absolutePath.includes('\0')) {
       throw new Error(NOT_ABSOLUTE);
     }
-    if (this.policy.mode === 'unrestricted') return this.readUnrestricted(absolutePath);
     if (absolutePath.split(sep).includes('..')) {
       throw new Error(`Restricted upload paths cannot contain parent traversal. ${SAME_PATH}: give it without '..' parts`);
     }
@@ -373,7 +356,11 @@ export class PathUploadReader {
       throw new Error(`Upload path is outside the configured directories or names a directory. ${SAME_PATH}: ` +
         `give a file inside those directories. This tool doesn't list them: ${ASK} which directories it may read`);
     }
-    return this.readRestricted(match.root, match.suffix.split(sep));
+    // Through an alias the worker checks that it still resolves to the
+    // pinned root, since the filesystem, and the agent's other tools, would
+    // read that path from wherever it now leads.
+    const alias = match.prefix === match.root.alias && match.root.alias !== match.root.canonical ? match.root.alias : undefined;
+    return this.readRestricted(match.root, match.suffix.split(sep), alias);
   }
 
   /** Refuse pending restricted reads and kill their workers; release every
@@ -391,9 +378,9 @@ export class PathUploadReader {
     for (const root of roots) { try { closeSync(root.fd); } catch {} }
   }
 
-  private readRestricted(root: Root, parts: string[]): Promise<Buffer> {
+  private readRestricted(root: Root, parts: string[], alias?: string): Promise<Buffer> {
     const limit = this.policy.maxBytes;
-    const input = JSON.stringify({ root: root.canonical, pinned: root.kernel, parts, limit });
+    const input = JSON.stringify({ root: root.canonical, pinned: root.kernel, parts, limit, ...(alias === undefined ? {} : { alias }) });
     if (Buffer.byteLength(input) > REQUEST_LIMIT) {
       return Promise.reject(new Error(`Upload path is too long. ${SAME_PATH}: give a shorter path to the file`));
     }
@@ -416,7 +403,7 @@ export class PathUploadReader {
       // children until it closes, and the reader's roots stay open until then.
       const settle = (answer: () => void) => { if (!settled) { settled = true; clearTimeout(timeout); answer(); } };
       const fail = (error: Error) => { settle(() => reject(error)); child.kill('SIGKILL'); };
-      const timeout = setTimeout(() => fail(timedOut('Restricted upload read')), READ_TIMEOUT_MS);
+      const timeout = setTimeout(() => fail(new Error(TIMED_OUT)), READ_TIMEOUT_MS);
       this.children.set(child, () => fail(new Error(CLOSED)));
       // Attached first: on EMFILE or ENFILE, spawn returns before it sets the
       // child's stdio, then emits 'error' and 'close'.
@@ -447,60 +434,5 @@ export class PathUploadReader {
       child.stdin.on('error', () => fail(new Error(`Could not send restricted upload request: ${HOST_FAULT}`)));
       child.stdin.end(input);
     });
-  }
-
-  /** Node can't cancel file I/O once started, as on an unresponsive network
-   *  filesystem: a read past its time is refused then, and abandoned, its
-   *  file closed when its I/O returns. It holds one of this thread's
-   *  READ_SLOTS from before its open until then. */
-  private readUnrestricted(path: string): Promise<Buffer> {
-    if (readsOutstanding >= READ_SLOTS) return Promise.reject(new Error(TOO_MANY_READS));
-    readsOutstanding++;
-    let late = false;
-    return new Promise((resolveRead, reject) => {
-      const timeout = setTimeout(() => { late = true; reject(timedOut('Upload path read')); }, READ_TIMEOUT_MS);
-      this.readUnrestrictedFile(path, () => late).finally(() => {
-        clearTimeout(timeout);
-        readsOutstanding--;
-      }).then(resolveRead, reject);
-    });
-  }
-
-  private async readUnrestrictedFile(path: string, late: () => boolean): Promise<Buffer> {
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
-      throw new Error(RESOURCE_ERRNOS.includes(error?.code as string) ? COULD_NOT_OPEN : UNREADABLE);
-    });
-    const abandoned = () => timedOut('Upload path read');
-    // A buffer of the size fstat gave and one byte more, to see a file that
-    // grew; growth is read on in chunks, never past the limit and one byte.
-    // They are joined after the close, so no copy is held while it waits.
-    const chunks: Buffer[] = [];
-    let size = 0;
-    try {
-      if (late()) throw abandoned();
-      const stat = await file.stat();
-      if (late()) throw abandoned();
-      if (!stat.isFile()) throw new Error(NOT_REGULAR);
-      const limit = this.policy.maxBytes;
-      if (stat.size > limit) throw tooLarge(limit);
-      let buffer = Buffer.alloc(stat.size + 1), filled = 0;
-      for (;;) {
-        const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, null);
-        if (late()) throw abandoned();
-        if (bytesRead === 0) break;
-        filled += bytesRead; size += bytesRead;
-        if (size > limit) throw tooLarge(limit);
-        if (filled === buffer.length) {
-          chunks.push(buffer);
-          buffer = Buffer.alloc(Math.min(GROWTH_CHUNK, limit + 1 - size)); filled = 0;
-        }
-      }
-      chunks.push(buffer.subarray(0, filled));
-    } catch (error) { throw ioFailed(error); }
-    finally { await file.close().catch((error: unknown) => { throw ioFailed(error); }); }
-    // A close that returned past the timeout: no one is waiting for the bytes,
-    // so they aren't joined into another copy of up to maxBytes.
-    if (late()) throw abandoned();
-    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
   }
 }

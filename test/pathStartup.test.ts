@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, fstatSync, realpathSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, fstatSync, realpathSync, symlinkSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -34,15 +34,44 @@ for (const [name, raw] of Object.entries({
   emptyRoots: '{"mode":"restricted","directories":[]}',
   relativeRoot: '{"mode":"restricted","directories":["private-relative"]}',
   nulRoot: JSON.stringify({ mode: 'restricted', directories: ['/private\0root'] }),
-  unknownKey: '{"mode":"unrestricted","private-key":true}',
-  unrestrictedRoots: '{"mode":"unrestricted","directories":["/private-root"]}',
-  zeroCap: '{"mode":"unrestricted","maxBytes":0}',
-  fractionalCap: '{"mode":"unrestricted","maxBytes":1.5}',
-  stringCap: '{"mode":"unrestricted","maxBytes":"private"}',
-  largeCap: '{"mode":"unrestricted","maxBytes":1073741825}',
+  unknownKey: '{"mode":"restricted","directories":["/private-root"],"private-key":true}',
+  missingRoots: '{"mode":"restricted"}',
+  zeroCap: '{"mode":"restricted","directories":["/private-root"],"maxBytes":0}',
+  fractionalCap: '{"mode":"restricted","directories":["/private-root"],"maxBytes":1.5}',
+  stringCap: '{"mode":"restricted","directories":["/private-root"],"maxBytes":"private"}',
+  largeCap: '{"mode":"restricted","directories":["/private-root"],"maxBytes":1073741825}',
+  relativePython: '{"mode":"restricted","directories":["/private-root"],"python":"private-python3"}',
 })) {
   test(`startup refuses path policy: ${name}, without echoing input`, () => refused(start(raw)));
 }
+
+const UNRESTRICTED_REFUSAL = 'SLACK_PATH_UPLOADS mode "unrestricted" is no longer supported: it let anyone who can ' +
+  "address the agent in Slack upload any file the connector's account can read, the connector's own Slack tokens " +
+  'included. Set {"mode":"restricted","directories":[...]} with only the directories to share, or unset ' +
+  'SLACK_PATH_UPLOADS for inline-only uploads';
+for (const raw of ['{"mode":"unrestricted"}', '{"mode":"unrestricted","maxBytes":1}',
+  '{"mode":"unrestricted","directories":["/private-root"]}', '{"mode":"unrestricted","private-key":true}']) {
+  test(`startup stops on the removed unrestricted mode, saying so, and never falls back: ${raw}`, t => {
+    const mock = t.mock.method(childProcess, 'spawnSync', () => { throw new Error('must not probe Python'); });
+    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    const result = start(raw);
+    assert.ok('refusal' in result && !('settings' in result));
+    assert.equal(result.refusal, UNRESTRICTED_REFUSAL);
+    refused(result);
+  });
+}
+
+test('startup refuses a root of / or under /proc by name', { skip: process.platform !== 'linux' }, t => {
+  const base = fixture(t), alias = join(base, 'private-everything');
+  symlinkSync('/', alias);
+  for (const directories of [['/'], ['/proc'], [alias], [base, '/proc/self']]) {
+    const result = start(JSON.stringify({ mode: 'restricted', directories }));
+    assert.ok('refusal' in result);
+    assert.equal(result.refusal, "SLACK_PATH_UPLOADS directories cannot be / or under /proc: those hold the connector's " +
+      'own environment, its Slack tokens included. Configure only the directories to share');
+    refused(result);
+  }
+});
 
 test('startup checks existing directory roots and releases all probe descriptors', t => {
   const base = fixture(t), root = join(base, 'root'), file = join(base, 'private-file');
@@ -68,27 +97,25 @@ test('startup checks existing directory roots and releases all probe descriptors
   for (const fd of opened) assert.throws(() => fstatSync(fd), /EBADF/);
 });
 
-test('startup refuses missing Python/capability without leaking diagnostics; unrestricted needs no Python', t => {
+test('startup refuses missing Python/capability without leaking diagnostics', t => {
   const root = fixture(t), saved = process.env.PATH;
   process.env.PATH = '/usr/bin:/opt/local/bin:relative';
   t.after(() => { process.env.PATH = saved; });
   const mock = t.mock.method(childProcess, 'spawnSync', () => ({ status: 1, stdout: '', stderr: 'private diagnostic' }));
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
   refused(start(JSON.stringify({ mode: 'restricted', directories: [root] })));
-  const result = start('{"mode":"unrestricted","maxBytes":1}');
-  assert.ok('settings' in result);
-  assert.deepEqual(result.settings.pathUploads, { mode: 'unrestricted', maxBytes: 1 });
-  // One probe for each fixed install location and each absolute PATH
-  // directory not among them, none for unrestricted mode.
+  // One probe for each fixed install location, none for PATH.
+  assert.equal(mock.mock.callCount(), 4);
+  refused(start(JSON.stringify({ mode: 'restricted', directories: [root], python: '/private/python3' })));
+  // The policy's python only.
   assert.equal(mock.mock.callCount(), 5);
 });
 
-test('startup refuses both enabled modes on Windows without affecting inline-only', t => {
+test('startup refuses path uploads on Windows without affecting inline-only', t => {
   const root = fixture(t), platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   try {
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
     refused(start(JSON.stringify({ mode: 'restricted', directories: [root] })));
-    refused(start('{"mode":"unrestricted"}'));
     assert.ok('settings' in start());
   } finally { Object.defineProperty(process, 'platform', platform); }
 });
@@ -106,7 +133,7 @@ net.Socket.prototype.connect = function (...args) {
   process.stderr.write('NETWORK_CONTACT\\n'); process.exit(91);
 };
 `);
-  for (const raw of ['private-not-json', '{"mode":"unrestricted","maxBytes":0}',
+  for (const raw of ['private-not-json', '{"mode":"restricted","directories":["/private-root"],"maxBytes":0}', '{"mode":"unrestricted"}',
     JSON.stringify({ mode: 'restricted', directories: [join(base, 'private-missing')] }),
     JSON.stringify({ mode: 'restricted', directories: [guard] })]) {
     const run = childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', '--stdio'], {

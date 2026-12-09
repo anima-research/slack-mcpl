@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {SlackAdapter} from '../src/slack-adapter.js';
 import {SlackMcplServer} from '../src/server.js';
 import {MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES} from '../src/content.js';
-import type {PathUploadConfig} from '../src/upload-path.js';
+import {PathUploadRefusal, UNRESTRICTED_REMOVED, type PathUploadConfig} from '../src/upload-path.js';
 import {connectHost, initialize, uploadEndpoint} from './harness.js';
 
 /** Counts opens and whole-file reads of `path`, through node:fs and
@@ -28,7 +28,7 @@ function watchOpens(t: {after(fn: () => unknown): void; mock: any}, path: string
   return () => count;
 }
 
-async function fixture(t: {after(fn: () => unknown): void}, mode?: 'restricted' | 'unrestricted',
+async function fixture(t: {after(fn: () => unknown): void}, mode?: 'restricted',
   options: {sendChannels?: string[]; disableDms?: boolean; maxBytes?: number} = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'path-tool-'));
   const path = join(directory, 'report.txt'); writeFileSync(path, 'synthetic report');
@@ -54,8 +54,7 @@ async function fixture(t: {after(fn: () => unknown): void}, mode?: 'restricted' 
     conversations: {async info() {return {channel: {is_im: true}};}},
   } as any, {on() {}} as any, 'UBOT', 'test', undefined, options.sendChannels, options.disableDms);
   const limit = options.maxBytes === undefined ? {} : {maxBytes: options.maxBytes};
-  const pathUploads: PathUploadConfig | undefined = mode === 'restricted' ? {mode, directories: [directory], ...limit}
-    : mode === 'unrestricted' ? {mode, ...limit} : undefined;
+  const pathUploads: PathUploadConfig | undefined = mode === 'restricted' ? {mode, directories: [directory], ...limit} : undefined;
   const server = new SlackMcplServer(slack, {pathUploads});
   const h = connectHost(server);
   t.after(async () => {
@@ -105,34 +104,37 @@ test('inline-only default retains schema/classes and, as upstream main does, tak
   }
 });
 
-for (const mode of ['restricted', 'unrestricted'] as const) {
-  test(`${mode}: path capability is explicit, classed files+comms and sends only bounded bytes`, async t => {
-    const h = await fixture(t, mode);
-    const {tools} = await h.host.sendRequest('tools/list', {}) as any;
-    const upload = tools.find((tool: any) => tool.name === 'upload_file');
-    assert.ok(upload.inputSchema.properties.path);
-    assert.deepEqual(upload.inputSchema.required, ['channelId']);
-    assert.deepEqual(upload._meta['mcpl/class'], ['comms', 'files']);
-    assert.equal((await h.call({path: h.path, messageId: '1.0', comment: 'report'})).isError, undefined);
-    const effect = h.uploads[0];
-    assert.ok(Buffer.isBuffer(effect.file));
-    assert.equal(effect.file.toString(), 'synthetic report');
-    assert.equal(effect.filename, 'report.txt');
-    assert.equal(effect.thread_ts, '1.0');
-    assert.equal(effect.initial_comment, 'report');
-    assert.equal(effect.path, undefined);
-  });
-}
+test('path capability is explicit, classed files+comms, states its limits and sends only bounded bytes', async t => {
+  const h = await fixture(t, 'restricted');
+  const {tools} = await h.host.sendRequest('tools/list', {}) as any;
+  const upload = tools.find((tool: any) => tool.name === 'upload_file');
+  assert.ok(upload.inputSchema.properties.path);
+  assert.deepEqual(upload.inputSchema.required, ['channelId']);
+  assert.deepEqual(upload._meta['mcpl/class'], ['comms', 'files']);
+  assert.match(upload.description, /path files up to 5 MiB \(5242880 bytes\), the operator's limit, and the bytes must reach Slack within 10 s, so a large file may time out below that limit\. /);
+  assert.match(upload.description, /Only configured directories on the connector filesystem are admitted; symlinks below roots are refused\.$/);
+  assert.equal((await h.call({path: h.path, messageId: '1.0', comment: 'report'})).isError, undefined);
+  const effect = h.uploads[0];
+  assert.ok(Buffer.isBuffer(effect.file));
+  assert.equal(effect.file.toString(), 'synthetic report');
+  assert.equal(effect.filename, 'report.txt');
+  assert.equal(effect.thread_ts, '1.0');
+  assert.equal(effect.initial_comment, 'report');
+  assert.equal(effect.path, undefined);
+});
 
-test('unrestricted mode preserves ordinary absolute parent spellings while restricted mode refuses them', async t => {
-  for (const mode of ['restricted', 'unrestricted'] as const) {
-    const h = await fixture(t, mode);
-    mkdirSync(join(h.directory, 'sub'));
-    const result = await h.call({path: `${h.directory}/sub/../report.txt`});
-    assert.equal(result.isError, mode === 'restricted' ? true : undefined);
-    assert.equal(h.uploads.length, mode === 'restricted' ? 0 : 1);
-    if (mode === 'unrestricted') assert.equal(h.uploads[0].file.toString(), 'synthetic report');
-  }
+test('an embedded server given the removed unrestricted mode refuses to start, rather than serving without paths', () => {
+  const slack = new SlackAdapter({} as any, {on() {}} as any, 'UBOT', 'test');
+  assert.throws(() => new SlackMcplServer(slack, {pathUploads: {mode: 'unrestricted'} as any}),
+    (error: Error) => error instanceof PathUploadRefusal && error.message === UNRESTRICTED_REMOVED);
+});
+
+test('restricted mode refuses absolute parent spellings, even ones that resolve inside a root', async t => {
+  const h = await fixture(t, 'restricted');
+  mkdirSync(join(h.directory, 'sub'));
+  const result = await h.call({path: `${h.directory}/sub/../report.txt`});
+  assert.equal(result.isError, true);
+  assert.equal(h.uploads.length, 0);
 });
 
 test('path cardinality, metadata and empty-file failures have no Slack effect', async t => {
@@ -192,7 +194,7 @@ for (const options of [{sendChannels: ['COTHER']}, {disableDms: true}]) {
 
 test('destination is revalidated after the file read before upload effects', async t => {
   const sendChannels = ['CDEST'];
-  const h = await fixture(t, 'unrestricted', {sendChannels});
+  const h = await fixture(t, 'restricted', {sendChannels});
   const reader = (h.server as any).pathReader;
   const read = reader.read.bind(reader);
   let reads = 0;
@@ -207,7 +209,7 @@ test('destination is revalidated after the file read before upload effects', asy
 });
 
 test('adapter never hands an unchecked path or oversized data to the Slack SDK', async t => {
-  const h = await fixture(t, 'unrestricted');
+  const h = await fixture(t, 'restricted');
   await assert.rejects(h.slack.uploadFile('CDEST', {filename: 'bad', data: h.path as any}), /bounded Buffer/);
   // Past Slack's own per-file limit, without allocating it.
   const large = Object.defineProperty(Buffer.alloc(1), 'byteLength', {value: SLACK_MAX_FILE_BYTES + 1});
@@ -215,34 +217,31 @@ test('adapter never hands an unchecked path or oversized data to the Slack SDK',
   assert.equal(h.started.length, 0);
 });
 
-for (const mode of ['unrestricted', 'restricted'] as const) {
-  test(`${mode}: maxBytes raises the path cap only, and the three steps get every byte`,
-    async t => {
-      const six = 6 * 1024 * 1024;
-      const capped = await fixture(t, mode);
-      writeFileSync(join(capped.directory, 'six.bin'), Buffer.alloc(six, 9));
-      const refused = await capped.call({path: join(capped.directory, 'six.bin')});
-      assert.equal(refused.isError, true);
-      assert.match(refused.content[0].text, /File exceeds the path upload limit of 5242880 bytes \(5 MiB\)/);
-      assert.equal(capped.started.length, 0);
+test('maxBytes raises the path cap only, and the three steps get every byte', async t => {
+  const six = 6 * 1024 * 1024;
+  const capped = await fixture(t, 'restricted');
+  writeFileSync(join(capped.directory, 'six.bin'), Buffer.alloc(six, 9));
+  const refused = await capped.call({path: join(capped.directory, 'six.bin')});
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /File exceeds the path upload limit of 5242880 bytes \(5 MiB\)/);
+  assert.equal(capped.started.length, 0);
 
-      const h = await fixture(t, mode, {maxBytes: 8 * 1024 * 1024});
-      const {tools} = await h.host.sendRequest('tools/list', {}) as any;
-      assert.match(tools.find((tool: any) => tool.name === 'upload_file').description,
-        /Inline content is capped at 5 MiB .* path files up to 8 MiB \(8388608 bytes\)/);
-      writeFileSync(join(h.directory, 'six.bin'), Buffer.alloc(six, 9));
-      assert.equal((await h.call({path: join(h.directory, 'six.bin')})).isError, undefined);
-      assert.equal(h.started[0].length, six);
-      assert.equal(h.uploads[0].file.length, six);
-      assert.ok(h.uploads[0].file.every((byte: number) => byte === 9));
-      assert.equal(h.uploads[0].filename, 'six.bin');
-      // Inline content keeps its 5 MiB cap.
-      const inline = await h.call({filename: 'big.txt', contentBase64: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString('base64')});
-      assert.equal(inline.isError, true);
-      assert.match(inline.content[0].text, /inline file too large/);
-      assert.equal(h.started.length, 1);
-    });
-}
+  const h = await fixture(t, 'restricted', {maxBytes: 8 * 1024 * 1024});
+  const {tools} = await h.host.sendRequest('tools/list', {}) as any;
+  assert.match(tools.find((tool: any) => tool.name === 'upload_file').description,
+    /Inline content is capped at 5 MiB .* path files up to 8 MiB \(8388608 bytes\)/);
+  writeFileSync(join(h.directory, 'six.bin'), Buffer.alloc(six, 9));
+  assert.equal((await h.call({path: join(h.directory, 'six.bin')})).isError, undefined);
+  assert.equal(h.started[0].length, six);
+  assert.equal(h.uploads[0].file.length, six);
+  assert.ok(h.uploads[0].file.every((byte: number) => byte === 9));
+  assert.equal(h.uploads[0].filename, 'six.bin');
+  // Inline content keeps its 5 MiB cap.
+  const inline = await h.call({filename: 'big.txt', contentBase64: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString('base64')});
+  assert.equal(inline.isError, true);
+  assert.match(inline.content[0].text, /inline file too large/);
+  assert.equal(h.started.length, 1);
+});
 
 test('restricted path refusals state that nothing was uploaded and do not echo outside paths', async t => {
   const h = await fixture(t, 'restricted');

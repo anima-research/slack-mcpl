@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { constants, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import fsPromises from 'node:fs/promises';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -9,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from '../src/content.js';
-import { PathUploadReader, validatePathUploadPolicy, RESTRICTED_UPLOAD_WORKER_SOURCE } from '../src/upload-path.js';
+import { PathUploadReader, PathUploadRefusal, validatePathUploadPolicy, RESTRICTED_UPLOAD_WORKER_SOURCE, UNRESTRICTED_REMOVED } from '../src/upload-path.js';
 
 function fixture(t: any) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'slack-upload-reader-')));
@@ -28,7 +27,7 @@ const HOST = "this is on the connector's side, not the path's. Calling again may
   `if it keeps failing, ${ASK}`;
 const tooLarge = (limit: number, mib: string) => `File exceeds the path upload limit of ${limit} bytes (${mib}). ` +
   `${SAME}: give a smaller file, such as this one split into parts, or ${ASK} to raise the limit`;
-const timedOut = (what: string) => `${what} timed out: the read didn't finish within its 5 s limit. Calling again may ` +
+const TIMED_OUT = `Restricted upload read timed out: the read didn't finish within its 5 s limit. Calling again may ` +
   `work if the filesystem was only briefly slow; if it keeps timing out, ${ASK} to check the filesystem the file is on`;
 const CLOSED = "Path upload reader is closed: the connector is closing or closed. Calling again won't help until " +
   'whoever runs it starts it again';
@@ -42,13 +41,33 @@ function reader(t: any, root: string) {
   return value;
 }
 
-for (const policy of [null, {}, [], true, { mode: 'unknown' }, { mode: 'unrestricted', directories: undefined },
-  { mode: 'unrestricted', extra: true }, { mode: 'restricted', directories: [] },
+for (const policy of [null, {}, [], true, { mode: 'unknown' }, { directories: ['/a'] }, { mode: 'restricted', directories: [] },
   { mode: 'restricted', directories: ['relative'] }, { mode: 'restricted', directories: ['/a\0b'] },
-  { mode: 'restricted', directories: ['/a', 1] }, { mode: 'restricted', directories: ['/a'], extra: false }]) {
+  { mode: 'restricted', directories: ['/a', 1] }, { mode: 'restricted', directories: ['/a'], extra: false },
+  { mode: 'restricted', directories: ['/a'], python: 'python3' }, { mode: 'restricted', directories: ['/a'], python: 3 },
+  { mode: 'restricted', directories: ['/a'], python: '/a\0b' }]) {
   test(`invalid policy fails closed: ${JSON.stringify(policy)}`, () => {
     assert.throws(() => validatePathUploadPolicy(policy));
     assert.throws(() => new PathUploadReader(policy as any));
+  });
+}
+
+const UNRESTRICTED_GONE = 'Path upload mode "unrestricted" is no longer supported: it let anyone who can address the agent ' +
+  "in Slack upload any file the connector's account can read, the connector's own Slack tokens included. Configure " +
+  '{"mode":"restricted","directories":[...]} with only the directories to share, or remove the path upload policy ' +
+  'for inline-only uploads';
+for (const policy of [{ mode: 'unrestricted' }, { mode: 'unrestricted', maxBytes: 1 },
+  { mode: 'unrestricted', directories: ['/a'] }, { mode: 'unrestricted', extra: true }]) {
+  test(`the removed unrestricted mode is refused by name, not read as another mode: ${JSON.stringify(policy)}`, (t) => {
+    const mock = t.mock.method(childProcess, 'spawnSync', () => { throw new Error('must not probe Python'); });
+    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    for (const refuse of [() => validatePathUploadPolicy(policy), () => new PathUploadReader(policy as any)]) {
+      assert.throws(refuse, (error: Error) => {
+        assert.ok(error instanceof PathUploadRefusal); assert.equal(error.message, UNRESTRICTED_GONE); return true;
+      });
+    }
+    assert.equal(UNRESTRICTED_REMOVED, UNRESTRICTED_GONE);
+    assert.equal(mock.mock.callCount(), 0);
   });
 }
 
@@ -59,57 +78,49 @@ test('policy is a copied frozen value, including directories and nonenumerable u
   assert.deepEqual(result, { mode: 'restricted', directories: ['/one'], maxBytes: MAX_ATTACHMENT_BYTES });
   assert.equal(Object.isFrozen(result), true);
   assert.equal(Object.isFrozen((result as any).directories), true);
-  assert.throws(() => validatePathUploadPolicy(Object.defineProperty({ mode: 'unrestricted' }, 'other', { value: 1 })));
+  assert.throws(() => validatePathUploadPolicy(Object.defineProperty({ mode: 'restricted', directories: ['/one'] }, 'other', { value: 1 })));
 });
 
-test('maxBytes is optional in both modes, defaults to the inline cap and may reach Slack\'s 1 GiB limit', () => {
+test('maxBytes is optional, defaults to the inline cap and may reach Slack\'s 1 GiB limit; python is optional', () => {
   assert.equal(SLACK_MAX_FILE_BYTES, 1073741824);
-  assert.deepEqual(validatePathUploadPolicy({ mode: 'unrestricted' }), { mode: 'unrestricted', maxBytes: MAX_ATTACHMENT_BYTES });
-  assert.deepEqual(validatePathUploadPolicy({ mode: 'unrestricted', maxBytes: 8 * 1024 * 1024 }),
-    { mode: 'unrestricted', maxBytes: 8 * 1024 * 1024 });
   assert.deepEqual(validatePathUploadPolicy({ mode: 'restricted', directories: ['/one'], maxBytes: SLACK_MAX_FILE_BYTES }),
     { mode: 'restricted', directories: ['/one'], maxBytes: SLACK_MAX_FILE_BYTES });
   assert.deepEqual(validatePathUploadPolicy({ mode: 'restricted', directories: ['/one'], maxBytes: 1 }),
     { mode: 'restricted', directories: ['/one'], maxBytes: 1 });
+  assert.deepEqual(validatePathUploadPolicy({ mode: 'restricted', directories: ['/one'], python: '/opt/py/bin/python3' }),
+    { mode: 'restricted', directories: ['/one'], maxBytes: MAX_ATTACHMENT_BYTES, python: '/opt/py/bin/python3' });
 });
 
 for (const maxBytes of [0, -1, 1.5, SLACK_MAX_FILE_BYTES + 1, '8388608', null, true, NaN, Infinity, undefined, Number.MAX_SAFE_INTEGER + 2]) {
-  for (const mode of ['restricted', 'unrestricted'] as const) {
-    test(`${mode} policy refuses maxBytes ${String(typeof maxBytes === 'string' ? JSON.stringify(maxBytes) : maxBytes)}`, () => {
-      const policy = mode === 'restricted' ? { mode, directories: ['/one'], maxBytes } : { mode, maxBytes };
-      assert.throws(() => validatePathUploadPolicy(policy),
-        { message: "Path upload maxBytes must be a whole number of bytes from 1 to 1073741824 (1 GiB, Slack's per-file limit)" });
-      assert.throws(() => new PathUploadReader(policy as any));
-    });
-  }
+  test(`policy refuses maxBytes ${String(typeof maxBytes === 'string' ? JSON.stringify(maxBytes) : maxBytes)}`, () => {
+    const policy = { mode: 'restricted', directories: ['/one'], maxBytes };
+    assert.throws(() => validatePathUploadPolicy(policy),
+      { message: "Path upload maxBytes must be a whole number of bytes from 1 to 1073741824 (1 GiB, Slack's per-file limit)" });
+    assert.throws(() => new PathUploadReader(policy as any));
+  });
 }
 
-test('a policy key other than mode, directories and maxBytes is still refused', () => {
-  assert.throws(() => validatePathUploadPolicy({ mode: 'unrestricted', maxBytes: 10, max: 10 }),
-    { message: 'In unrestricted mode, a path upload policy takes no key but mode, maxBytes' });
+test('a policy key other than mode, directories, maxBytes and python is still refused', () => {
   assert.throws(() => validatePathUploadPolicy({ mode: 'restricted', directories: ['/one'], maxBytes: 10, limit: 10 }),
-    { message: 'In restricted mode, a path upload policy takes no key but mode, directories, maxBytes' });
+    { message: 'A path upload policy takes no key but mode, directories, maxBytes, python' });
 });
 
-for (const mode of ['unrestricted', 'restricted'] as const) {
-  test(`${mode}: a 6 MiB file is refused at the default limit and read whole under maxBytes 8 MiB`,
-    async (t) => {
-      const h = fixture(t), path = join(h.root, 'six');
-      writeFileSync(path, Buffer.alloc(6 * 1024 * 1024, 7));
-      const open = (maxBytes?: number) => {
-        const config = mode === 'restricted' ? { mode, directories: [h.root] } : { mode };
-        const r = new PathUploadReader(maxBytes === undefined ? config : { ...config, maxBytes });
-        t.after(() => r.close());
-        return r;
-      };
-      await assert.rejects(open().read(path), { message: tooLarge(5242880, '5 MiB') });
-      const data = await open(8 * 1024 * 1024).read(path);
-      assert.equal(data.length, 6 * 1024 * 1024);
-      assert.ok(data.every((byte) => byte === 7));
-      await assert.rejects(open(6 * 1024 * 1024 - 1).read(path),
-        { message: tooLarge(6291455, '6 MiB') });
-    });
-}
+test('a 6 MiB file is refused at the default limit and read whole under maxBytes 8 MiB', async (t) => {
+  const h = fixture(t), path = join(h.root, 'six');
+  writeFileSync(path, Buffer.alloc(6 * 1024 * 1024, 7));
+  const open = (maxBytes?: number) => {
+    const config = { mode: 'restricted' as const, directories: [h.root] };
+    const r = new PathUploadReader(maxBytes === undefined ? config : { ...config, maxBytes });
+    t.after(() => r.close());
+    return r;
+  };
+  await assert.rejects(open().read(path), { message: tooLarge(5242880, '5 MiB') });
+  const data = await open(8 * 1024 * 1024).read(path);
+  assert.equal(data.length, 6 * 1024 * 1024);
+  assert.ok(data.every((byte) => byte === 7));
+  await assert.rejects(open(6 * 1024 * 1024 - 1).read(path),
+    { message: tooLarge(6291455, '6 MiB') });
+});
 
 test('restricted reader accepts configured/canonical aliases and nested regular files without changing cwd', async (t) => {
   const h = fixture(t), initialCwd = process.cwd();
@@ -118,9 +129,37 @@ test('restricted reader accepts configured/canonical aliases and nested regular 
   assert.deepEqual(await r.read(join(alias, 'file')), Buffer.from('safe'));
   assert.deepEqual(await r.read(join(h.root, 'nested', 'file')), Buffer.from('nested'));
   assert.equal(process.cwd(), initialCwd);
-  rmSync(alias); symlinkSync(h.outside, alias);
-  assert.deepEqual(await r.read(join(alias, 'file')), Buffer.from('safe')); // alias is pinned at construction
 });
+
+test('an alias root re-pointed after startup is refused through the alias, not read from its old target', async (t) => {
+  // The alias was resolved once, at startup: the filesystem, and so the
+  // agent's other tools, now read the alias's path from its new target.
+  const h = fixture(t), alias = join(h.base, 'alias'); symlinkSync(h.root, alias);
+  const r = reader(t, alias);
+  assert.deepEqual(await r.read(join(alias, 'file')), Buffer.from('safe'));
+  rmSync(alias); symlinkSync(h.outside, alias);
+  await assert.rejects(r.read(join(alias, 'file')), { message: ROOT_CHANGED });
+  rmSync(alias);
+  await assert.rejects(r.read(join(alias, 'file')), { message: ROOT_CHANGED });
+  // The canonical path still names the pinned root's file.
+  assert.deepEqual(await r.read(join(h.root, 'file')), Buffer.from('safe'));
+  // Pointed back, the alias reads again.
+  symlinkSync(h.root, alias);
+  assert.deepEqual(await r.read(join(alias, 'nested', 'file')), Buffer.from('nested'));
+});
+
+for (const root of ['/', '/proc', `/proc/${process.pid}`, 'alias to /']) {
+  test(`a root of ${root} is refused at startup, since it holds the connector's own environment`, { skip: root.startsWith('/proc') && process.platform !== 'linux' }, (t) => {
+    let directory = root;
+    if (root === 'alias to /') { const h = fixture(t); directory = join(h.base, 'everything'); symlinkSync('/', directory); }
+    assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [directory] }), (error: Error) => {
+      assert.ok(error instanceof PathUploadRefusal);
+      assert.equal(error.message, "Path upload directories cannot be / or under /proc: those hold the connector's own " +
+        'environment, its Slack tokens included. Configure only the directories to share');
+      return true;
+    });
+  });
+}
 
 test('restricted paths reject siblings, traversal, NULs, relative paths, roots and every inner symlink', async (t) => {
   const h = fixture(t), r = reader(t, h.root);
@@ -150,31 +189,18 @@ test('overlapping roots choose the most specific pinned root', async (t) => {
   await assert.rejects(r.read(join(nested, 'file')), /root.*replaced|root.*moved/);
 });
 
-test('both readers reject nonregular files and accept exact cap/empty regular files', async (t) => {
+test('the reader rejects nonregular files and accepts exact cap/empty regular files', async (t) => {
   const h = fixture(t);
   childProcess.execFileSync('mkfifo', [join(h.root, 'pipe')]);
-  const unrestricted = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => unrestricted.close());
-  for (const r of [reader(t, h.root), unrestricted]) {
-    await assert.rejects(r.read(join(h.root, 'nested')), /regular file/);
-    await assert.rejects(r.read(join(h.root, 'pipe')), /regular file/);
-    writeFileSync(join(h.root, 'bytes'), Buffer.alloc(MAX_ATTACHMENT_BYTES + 1));
-    await assert.rejects(r.read(join(h.root, 'bytes')), /5 MiB/);
-    writeFileSync(join(h.root, 'bytes'), Buffer.alloc(MAX_ATTACHMENT_BYTES, 3));
-    assert.equal((await r.read(join(h.root, 'bytes'))).length, MAX_ATTACHMENT_BYTES);
-    writeFileSync(join(h.root, 'bytes'), '');
-    assert.equal((await r.read(join(h.root, 'bytes'))).length, 0);
-  }
-});
-
-test('unrestricted mode needs no Python, permits symlinks and retains OS access limits', async (t) => {
-  const h = fixture(t);
-  const mock = t.mock.method(childProcess, 'spawnSync', () => { throw new Error('must not probe Python'); });
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-  symlinkSync(join(h.outside, 'file'), join(h.root, 'link'));
-  assert.deepEqual(await r.read(join(h.root, 'link')), Buffer.from('outside'));
-  await assert.rejects(r.read(join(h.base, 'missing')), { message: `Upload path is unreadable: check that the file exists. ${SAME} ` +
-    `unless that changes; if it exists, ${ASK} to make it readable to the connector's account` });
+  const r = reader(t, h.root);
+  await assert.rejects(r.read(join(h.root, 'nested')), /regular file/);
+  await assert.rejects(r.read(join(h.root, 'pipe')), /regular file/);
+  writeFileSync(join(h.root, 'bytes'), Buffer.alloc(MAX_ATTACHMENT_BYTES + 1));
+  await assert.rejects(r.read(join(h.root, 'bytes')), /5 MiB/);
+  writeFileSync(join(h.root, 'bytes'), Buffer.alloc(MAX_ATTACHMENT_BYTES, 3));
+  assert.equal((await r.read(join(h.root, 'bytes'))).length, MAX_ATTACHMENT_BYTES);
+  writeFileSync(join(h.root, 'bytes'), '');
+  assert.equal((await r.read(join(h.root, 'bytes'))).length, 0);
 });
 
 test('restricted mode fails closed when optional Python capability probing fails', (t) => {
@@ -196,50 +222,6 @@ test('constructor failure closes previously pinned roots and close is idempotent
   for (const fd of fds) assert.throws(() => fstatSync(fd), /bad file descriptor|EBADF/);
   const r = reader(t, h.root); r.close(); r.close();
   assert.throws(() => fstatSync(fds.at(-1)!), /bad file descriptor|EBADF/);
-});
-
-test('unrestricted reader caps growth despite stale size and closes the same descriptor', async (t) => {
-  let closed = 0, capacity = 0;
-  const mock = t.mock.method(fsPromises, 'open', async () => ({
-    stat: async () => ({ isFile: () => true, size: 1 }),
-    read: async (_data: Buffer, _offset: number, length: number) => { capacity += length; return { bytesRead: length }; },
-    close: async () => { closed++; },
-  }));
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-  await assert.rejects(r.read(join(fixture(t).root, 'growing')), /5 MiB/);
-  assert.equal(closed, 1); assert.equal(capacity, MAX_ATTACHMENT_BYTES + 1);
-});
-
-test('unrestricted reader allocates from the file\'s size and stops a file growing past maxBytes', async (t) => {
-  const maxBytes = 8 * 1024 * 1024, sizes: number[] = [];
-  let capacity = 0;
-  const mock = t.mock.method(fsPromises, 'open', async () => ({
-    stat: async () => ({ isFile: () => true, size: 3 }),
-    read: async (data: Buffer, _offset: number, length: number) => {
-      sizes.push(data.length); capacity += length; return { bytesRead: length };
-    },
-    close: async () => {},
-  }));
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  const r = new PathUploadReader({ mode: 'unrestricted', maxBytes }); t.after(() => r.close());
-  await assert.rejects(r.read(join(fixture(t).root, 'growing')), { message: tooLarge(8388608, '8 MiB') });
-  assert.equal(capacity, maxBytes + 1);
-  assert.equal(sizes[0], 4); // the size fstat gave, and one byte more
-  assert.ok(sizes.every((size) => size <= 64 * 1024));
-});
-
-test('unrestricted reader refuses a file fstat says is past maxBytes before reading it', async (t) => {
-  let reads = 0;
-  const mock = t.mock.method(fsPromises, 'open', async () => ({
-    stat: async () => ({ isFile: () => true, size: SLACK_MAX_FILE_BYTES }),
-    read: async () => { reads++; return { bytesRead: 0 }; },
-    close: async () => {},
-  }));
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  const r = new PathUploadReader({ mode: 'unrestricted', maxBytes: 1000 }); t.after(() => r.close());
-  await assert.rejects(r.read(join(fixture(t).root, 'huge')), { message: tooLarge(1000, 'under 0.01 MiB') });
-  assert.equal(reads, 0);
 });
 
 // Derivative programs run only in this test runner. Production's static worker
@@ -432,13 +414,11 @@ test('the Python probe passes over an unsupported python3 to a supported one lat
   assert.ok(commands.length >= 2); assert.notEqual(commands[0], commands[1]);
 });
 
-test('after the fixed locations, python3 is looked for in each absolute PATH directory not yet tried, in order', (t) => {
-  const h = fixture(t), python: string = (reader(t, h.root) as any).python, bin = join(h.base, 'bin'), other = join(h.base, 'other');
+test('python3 is looked for only in the fixed locations, never on PATH, unless the policy names one, which is then the only candidate', (t) => {
+  const h = fixture(t), python: string = (reader(t, h.root) as any).python, bin = join(h.base, 'bin');
   const fixed = ['/usr/bin/python3', '/bin/python3', '/usr/local/bin/python3', '/opt/homebrew/bin/python3'];
   const saved = process.env.PATH;
-  // Empty and relative entries would name the working directory, so they are
-  // passed over, and so is a directory already tried, however it is spelled.
-  process.env.PATH = ['', 'relative/bin', '.', '/usr/bin', `${bin}/`, other, bin].join(':');
+  process.env.PATH = [bin, '/usr/bin', 'relative/bin'].join(':');
   t.after(() => { process.env.PATH = saved; });
   const original = childProcess.spawnSync;
   let commands: string[] = [], supported = '';
@@ -446,18 +426,25 @@ test('after the fixed locations, python3 is looked for in each absolute PATH dir
     // The pin-time root probe (given the root as fd 3) runs the Python found.
     if (opts.stdio) return (original as any)(command, args, opts);
     commands.push(command);
-    // Every candidate is checked as a fixed one is: only the one taken here works.
     if (command !== supported) return { status: 1, stderr: 'RuntimeError: unsupported platform', stdout: '' };
     return (original as any)(python, args, opts);
   });
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  supported = join(other, 'python3');
-  assert.equal((reader(t, h.root) as any).python, python);
-  assert.deepEqual(commands, [...fixed, join(bin, 'python3'), join(other, 'python3')]);
+  const refused = { message: 'Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots' };
+  // A python3 in a PATH directory is never tried: the fixed locations only.
+  supported = join(bin, 'python3');
+  assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [h.root] }), refused);
+  assert.deepEqual(commands, fixed);
+  // The policy's python is the one candidate: no fixed location is tried.
+  commands = []; supported = join(h.base, 'opt', 'python3');
+  const r = new PathUploadReader({ mode: 'restricted', directories: [h.root], python: supported }); t.after(() => r.close());
+  assert.equal((r as any).python, python);
+  assert.deepEqual(commands, [supported]);
+  assert.deepEqual(r.policy.python, supported);
+  // One that fails its probe refuses the policy, with no fallback to the fixed locations.
   commands = []; supported = 'none';
-  assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [h.root] }),
-    { message: 'Restricted uploads require Python 3.9+, descriptor-path support and readable directory roots' });
-  assert.deepEqual(commands, [...fixed, join(bin, 'python3'), join(other, 'python3')]);
+  assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [h.root], python: '/opt/missing/python3' }), refused);
+  assert.deepEqual(commands, ['/opt/missing/python3']);
 });
 
 test('restricted startup refuses a root whose ancestor is searchable but cannot be opened for reading', (t) => {
@@ -545,253 +532,6 @@ test('an interpreter that does not exist fails as Node really fails a spawn: ref
   assert.throws(() => fstatSync(rootFd), /bad file descriptor|EBADF/);
 });
 
-for (const stall of ['open', 'read'] as const) {
-  test(`an unrestricted ${stall} that does not return is refused when its time is up, and its file closed when it does`, async (t) => {
-    let finish!: () => void, closed = 0, reads = 0;
-    const stalled = new Promise<void>((done) => { finish = done; });
-    const handle = {
-      stat: async () => ({ isFile: () => true, size: 4 }),
-      read: async (_data: Buffer, _offset: number, length: number) => {
-        reads++;
-        if (stall === 'read') await stalled;
-        return { bytesRead: reads === 1 ? Math.min(length, 4) : 0 };
-      },
-      close: async () => { closed++; },
-    };
-    const mock = t.mock.method(fsPromises, 'open', async () => { if (stall === 'open') await stalled; return handle; });
-    syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-    let outcome: unknown = 'pending';
-    const pending = r.read('/mnt/unresponsive/report').then(() => 'resolved', (error: Error) => error.message);
-    void pending.then((value) => { outcome = value; });
-    await new Promise((done) => setImmediate(done));
-    t.mock.timers.tick(5000);
-    await new Promise((done) => setImmediate(done));
-    assert.equal(outcome, timedOut('Upload path read'));
-    finish();
-    await new Promise((done) => setImmediate(done));
-    assert.equal(closed, 1); assert.equal(reads, stall === 'read' ? 1 : 0);
-  });
-}
-
-const TOO_MANY = 'Upload path read refused: 2 earlier path reads are still waiting on the filesystem, ' +
-  "the most this connector lets run at once. This is on the connector's side, not the path's. Calling again may work " +
-  `once they return; if it keeps being refused, ${ASK} to check the filesystem the files are on`;
-
-test('unrestricted reads take one of two slots before opening and keep it until their I/O returns, past their timeout too', async (t) => {
-  // Node can't cancel a stalled open or read; each holds a libuv pool thread,
-  // a descriptor and its buffers until it returns.
-  const stalls: (() => void)[] = [], opened: string[] = [];
-  let closed = 0;
-  const handle = {
-    stat: async () => ({ isFile: () => true, size: 4 }),
-    read: async (data: Buffer, offset: number, length: number) => {
-      const bytesRead = offset === 0 && length > 4 ? data.write('safe', offset) : 0;
-      return { bytesRead };
-    },
-    close: async () => { closed++; },
-  };
-  const mock = t.mock.method(fsPromises, 'open', async (path: string) => {
-    opened.push(path);
-    if (path.startsWith('/mnt/missing/')) throw new Error('ENOENT');
-    if (path.startsWith('/mnt/unresponsive/')) await new Promise<void>((done) => stalls.push(done));
-    return handle;
-  });
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-  t.after(() => { for (const finish of stalls) finish(); });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-  const turn = () => new Promise((done) => setImmediate(done));
-  const outcome = (read: Promise<Buffer>) => read.then((data) => data.toString(), (error: Error) => error.message);
-  // Reads that finish or fail give their slot back.
-  for (const name of ['one', 'two', 'three']) {
-    assert.match(await outcome(r.read(`/mnt/missing/${name}`)), /^Upload path is unreadable/);
-  }
-  assert.equal(await outcome(r.read('/mnt/ok/first')), 'safe');
-  // Two at once take both slots while still within their time: a third
-  // started with them is refused before it opens anything.
-  const one = outcome(r.read('/mnt/unresponsive/one')), two = outcome(r.read('/mnt/unresponsive/two'));
-  assert.equal(await outcome(r.read('/mnt/ok/second')), TOO_MANY);
-  await turn();
-  assert.deepEqual(opened.slice(-2), ['/mnt/unresponsive/one', '/mnt/unresponsive/two']);
-  // Timed out, they keep their slots until their opens return.
-  t.mock.timers.tick(5000);
-  assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
-  assert.equal(await outcome(r.read('/mnt/ok/third')), TOO_MANY);
-  assert.equal(opened.some((path) => path.startsWith('/mnt/ok/') && path !== '/mnt/ok/first'), false);
-  // One returns: it is closed and its slot given back. A read in time, and
-  // one made as soon as that answers, each go through.
-  stalls[0]!();
-  await turn();
-  assert.equal(closed, 2);
-  assert.equal(await r.read('/mnt/ok/fourth').then(() => outcome(r.read('/mnt/ok/fifth'))), 'safe');
-  stalls[1]!();
-  await turn();
-  assert.equal(closed, 5);
-  assert.equal(await outcome(r.read('/mnt/ok/sixth')), 'safe');
-});
-
-/** fs/promises' open, replaced for one test with `opener`. */
-function replaceOpen(t: any, opener: (path: string) => Promise<unknown>) {
-  const mock = t.mock.method(fsPromises, 'open', opener);
-  syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-}
-const turn = () => new Promise((done) => setImmediate(done));
-const settledAs = (read: Promise<Buffer>) => read.then((data) => data.toString(), (error: Error) => error.message);
-/** A file handle that reads 'safe'; `stall` holds each of its `stage` calls
- *  until released, and `fail` makes them reject as the system would. */
-function handleFor(stage: 'stat' | 'read' | 'close', how: { stall?: (() => void)[]; fail?: boolean } = {}) {
-  const at = async (name: string) => {
-    if (name !== stage) return;
-    if (how.stall) await new Promise<void>((done) => how.stall!.push(done));
-    if (how.fail) throw Object.assign(new Error(`EIO: i/o error, ${name === 'stat' ? 'fstat' : name}`), { code: 'EIO' });
-  };
-  return {
-    closed: 0,
-    async stat() { await at('stat'); return { isFile: () => true, size: 4 }; },
-    async read(data: Buffer, offset: number, length: number) {
-      await at('read');
-      return { bytesRead: offset === 0 && length > 4 ? data.write('safe', offset) : 0 };
-    },
-    async close() { await at('close'); this.closed++; },
-  };
-}
-const IO_FAILED = (what: string) => `Upload path read failed (EIO: i/o error, ${what}). Calling again may work if the ` +
-  `filesystem's fault was brief; if it keeps failing, ${ASK} to check the filesystem the file is on`;
-
-test('the two slots are the thread\'s (per JS isolate): two readers, as two servers would have, share them', async (t) => {
-  const stalls: (() => void)[] = [], opened: string[] = [];
-  replaceOpen(t, async (path: string) => {
-    opened.push(path);
-    if (path.startsWith('/mnt/unresponsive/')) await new Promise<void>((done) => stalls.push(done));
-    return handleFor('stat');
-  });
-  t.after(() => { for (const finish of stalls) finish(); });
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const first = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => first.close());
-  const second = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => second.close());
-  // The first reader's two stalled reads take both slots: the second reader's
-  // reads are refused before they open anything, within the two's time and
-  // past it.
-  const one = settledAs(first.read('/mnt/unresponsive/one')), two = settledAs(first.read('/mnt/unresponsive/two'));
-  await turn();
-  assert.equal(await settledAs(second.read('/mnt/ok/a')), TOO_MANY);
-  assert.equal(await settledAs(second.read('/mnt/ok/b')), TOO_MANY);
-  t.mock.timers.tick(5000);
-  assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
-  assert.equal(await settledAs(second.read('/mnt/ok/c')), TOO_MANY);
-  assert.deepEqual(opened, ['/mnt/unresponsive/one', '/mnt/unresponsive/two']);
-  // A slot the first reader's read gives back is the second's to take; with
-  // it taken, the first reader is refused in turn.
-  stalls[0]!();
-  await turn();
-  const held = settledAs(second.read('/mnt/unresponsive/three'));
-  await turn();
-  assert.equal(await settledAs(first.read('/mnt/ok/d')), TOO_MANY);
-  stalls[1]!(); stalls[2]!();
-  assert.equal(await held, 'safe');
-  await turn();
-  assert.deepEqual(await Promise.all([settledAs(first.read('/mnt/ok/e')), settledAs(second.read('/mnt/ok/f'))]), ['safe', 'safe']);
-});
-
-for (const stage of ['stat', 'read', 'close'] as const) {
-  test(`an unrestricted read keeps its slot while its ${stage} is pending, past its timeout, and gives it back when it returns or fails`, async (t) => {
-    const stalls: (() => void)[] = [], handles: ReturnType<typeof handleFor>[] = [];
-    replaceOpen(t, async (path: string) => {
-      const handle = handleFor(stage, path.startsWith('/mnt/unresponsive/') ? { stall: stalls }
-        : path.startsWith('/mnt/failing/') ? { fail: true } : {});
-      handles.push(handle);
-      return handle;
-    });
-    t.after(() => { for (const finish of stalls) finish(); });
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-    // Failing at this stage, again and again, gives the slot back each time.
-    const failed = IO_FAILED(stage === 'stat' ? 'fstat' : stage);
-    for (const name of ['one', 'two', 'three']) assert.equal(await settledAs(r.read(`/mnt/failing/${name}`)), failed);
-    assert.deepEqual(handles.map((handle) => handle.closed), stage === 'close' ? [0, 0, 0] : [1, 1, 1]);
-    // Two stalled at this stage hold both slots, in time and past it.
-    const one = settledAs(r.read('/mnt/unresponsive/one')), two = settledAs(r.read('/mnt/unresponsive/two'));
-    await turn();
-    assert.equal(stalls.length, 2);
-    assert.equal(await settledAs(r.read('/mnt/ok/first')), TOO_MANY);
-    t.mock.timers.tick(5000);
-    assert.equal(await one, timedOut('Upload path read')); assert.equal(await two, timedOut('Upload path read'));
-    assert.equal(await settledAs(r.read('/mnt/ok/second')), TOO_MANY);
-    // Each gives its slot back only once its I/O, close included, returns.
-    for (const finish of stalls.splice(0)) finish();
-    await turn(); await turn();
-    assert.equal(handles.length, 5);
-    assert.deepEqual(await Promise.all([settledAs(r.read('/mnt/ok/third')), settledAs(r.read('/mnt/ok/fourth'))]), ['safe', 'safe']);
-  });
-}
-
-test('a read whose close returns past its timeout is not joined into another copy of its bytes', async (t) => {
-  // A file that grew past its fstat size, so its bytes are read in chunks
-  // and would be joined after the close.
-  let release!: () => void, reads = 0, closed = 0;
-  const closing = new Promise<void>((done) => { release = done; });
-  replaceOpen(t, async () => ({
-    stat: async () => ({ isFile: () => true, size: 0 }),
-    read: async (data: Buffer, offset: number) => {
-      reads++;
-      return { bytesRead: reads === 1 ? data.write('s', offset) : reads === 2 ? data.write('afe', offset) : 0 };
-    },
-    close: async () => { await closing; closed++; },
-  }));
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const concat = t.mock.method(Buffer, 'concat');
-  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-  const late = settledAs(r.read('/mnt/slow-close/report'));
-  await turn();
-  assert.equal(reads, 3);
-  t.mock.timers.tick(5000);
-  assert.equal(await late, timedOut('Upload path read'));
-  release();
-  await turn(); await turn();
-  assert.equal(closed, 1);
-  assert.equal(concat.mock.callCount(), 0);
-  // Its slot came back all the same, and a read in time is joined as before.
-  release = () => {}; reads = 0;
-  assert.equal(await settledAs(r.read('/mnt/slow-close/again')), 'safe');
-  assert.equal(concat.mock.callCount(), 1);
-});
-
-test('an unrestricted open refused for the connector\'s descriptors or memory says so, not that the file is unreadable', async (t) => {
-  let code = 'EMFILE';
-  replaceOpen(t, async () => { throw Object.assign(new Error(`${code}: too many open files`), { code }); });
-  const r = new PathUploadReader({ mode: 'unrestricted' }); t.after(() => r.close());
-  for (code of ['EMFILE', 'ENFILE', 'ENOMEM']) {
-    assert.equal(await settledAs(r.read('/mnt/reports/report')), `Could not open upload path: ${HOST}`);
-  }
-  for (code of ['ENOENT', 'EACCES']) {
-    assert.match(await settledAs(r.read('/mnt/reports/report')), /^Upload path is unreadable: check that the file exists/);
-  }
-});
-
-test('real unrestricted reads stalled in libuv on two readers in one process: of four started at once two are admitted, and they keep their slots past their timeout until their I/O returns', () => {
-  // The child fills libuv's pool with opens of FIFOs no one writes to, so the
-  // reader's own opens wait for real; see uploadPathStallChild.ts. Two reads
-  // go to one reader and two to another, as two servers in one thread would
-  // make them: the second reader's are refused, since the slots are the
-  // thread's (per JS isolate) and the first reader holds both.
-  const result = childProcess.spawnSync(process.execPath, ['--import', 'tsx', 'test/uploadPathStallChild.ts'], {
-    encoding: 'utf8', timeout: 30000, env: { ...process.env, UV_THREADPOOL_SIZE: '4' },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const timeout = timedOut('Upload path read');
-  assert.deepEqual(JSON.parse(result.stdout), {
-    started: [{ refused: TOO_MANY }, { refused: TOO_MANY }],
-    pendingWhileStalled: [true, true],
-    afterTimeout: [{ refused: timeout }, { refused: timeout }],
-    // Past their timeout, the two keep both slots: every reader, a new one
-    // included, is refused.
-    refusedAfterTimeout: [{ refused: TOO_MANY }, { refused: TOO_MANY }, { refused: TOO_MANY }],
-    bothAfterRelease: [{ read: 'safe' }, { read: 'safe' }],
-  });
-});
-
 test('a root moved once the walk has found it is refused, not taken as its own expected path', async (t) => {
   // The worker's walk from / finds the pinned root at its canonical path; a
   // rename just after it leaves the descriptors matching by inode, so only
@@ -864,7 +604,7 @@ for (const end of ['timer', 'reader close'] as const) {
     if (end === 'timer') t.mock.timers.tick(5000); else r.close();
     await new Promise((done) => setImmediate(done));
     assert.equal(child.kills, 1);
-    assert.equal(outcome, end === 'timer' ? timedOut('Restricted upload read') : CLOSED);
+    assert.equal(outcome, end === 'timer' ? TIMED_OUT : CLOSED);
     r.close();
     assert.equal(fstatSync(rootFd).isDirectory(), true);
     child.emit('close', null);

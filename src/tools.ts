@@ -292,16 +292,15 @@ export function policySubscriptionTool(tool: ToolDefinition, policy: boolean): T
 /** Inline-only remains the default; path capability is operator configuration. */
 export function toolDefinitionsForPathUploads(policy?: PathUploadPolicy): ToolDefinition[] {
   if (!policy) return toolDefinitions;
-  const boundary = policy.mode === 'restricted'
-    ? 'Only configured directories on the connector filesystem are admitted; symlinks below roots are refused.'
-    : 'The operator explicitly permits any regular file readable by the connector account; symlinks are allowed.';
+  const boundary = 'Only configured directories on the connector filesystem are admitted; symlinks below roots are refused.';
   return toolDefinitions.map(tool => tool.name !== 'upload_file' ? tool : {
     ...tool,
     description:
       'Upload a file to a Slack conversation, optionally into a thread and with a message. ' +
       'Pass exactly one of path (a file on this server\'s filesystem), content (text) or contentBase64 (base64). ' +
       'Inline content is capped at 5 MiB of file bytes, after base64 is decoded or text is encoded as UTF-8; ' +
-      `path files up to ${mebibytes(policy.maxBytes)} (${policy.maxBytes} bytes), the operator's limit. ` +
+      `path files up to ${mebibytes(policy.maxBytes)} (${policy.maxBytes} bytes), the operator's limit, ` +
+      'and the bytes must reach Slack within 10 s, so a large file may time out below that limit. ' +
       'Same write rules as send_message. ' + boundary,
     inputSchema: {
       ...tool.inputSchema,
