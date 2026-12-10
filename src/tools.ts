@@ -2,6 +2,7 @@
  * MCP tool definitions and input types for Slack operations.
  * These tools work in both MCP and MCPL mode.
  */
+import { mebibytes, type PathUploadPolicy } from './upload-path.js';
 import {AUTHOR_ID, PARENT_IDS, READ_LIMITS} from './history-read.js';
 
 const readProperties = {
@@ -286,4 +287,29 @@ export function policySubscriptionTool(tool: ToolDefinition, policy: boolean): T
   if (tool.name === 'unsubscribe_channel') return { ...tool, description: tool.description!.replace(
     'from there will still arrive.', 'from there remain eligible, subject to access admission and successful delivery.') };
   return tool;
+}
+
+/** Inline-only remains the default; path capability is operator configuration. */
+export function toolDefinitionsForPathUploads(policy?: PathUploadPolicy): ToolDefinition[] {
+  if (!policy) return toolDefinitions;
+  const boundary = 'Only configured directories on the connector filesystem are admitted; symlinks below roots are refused.';
+  return toolDefinitions.map(tool => tool.name !== 'upload_file' ? tool : {
+    ...tool,
+    description:
+      'Upload a file to a Slack conversation, optionally into a thread and with a message. ' +
+      'Pass exactly one of path (a file on this server\'s filesystem), content (text) or contentBase64 (base64). ' +
+      'Inline content is capped at 5 MiB of file bytes, after base64 is decoded or text is encoded as UTF-8; ' +
+      `path files up to ${mebibytes(policy.maxBytes)} (${policy.maxBytes} bytes), the operator's limit, ` +
+      'and the bytes must reach Slack within 10 s, so a large file may time out below that limit. ' +
+      'Same write rules as send_message. ' + boundary,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...tool.inputSchema.properties,
+        path: {type: 'string', description: 'Absolute regular-file path on the connector filesystem/account, not necessarily the agent host. ' + boundary},
+        filename: {type: 'string', description: 'Slack filename; required for inline data, defaults to basename for path uploads'},
+      },
+      required: ['channelId'],
+    },
+  });
 }

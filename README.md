@@ -106,22 +106,26 @@ does not declare `channels.streaming`.
 
 ## Upload a file
 
-Use `upload_file` with a Slack `channelId`, a required `filename`, and exactly
+By default, use `upload_file` with a Slack `channelId`, a required `filename`, and exactly
 one of `content` (UTF-8 text) or `contentBase64` (canonical RFC 4648 base64,
 with padding where required, and no whitespace or data-URI prefix). The
 content must be nonempty. This server limits inline content to 5 MiB
 (5,242,880 bytes), measured after UTF-8 encoding or base64 decoding; this is
-the server's inline limit, not Slack's file-size limit. The tool accepts
-inline content only; it does not read a path on the server. An agent writes
-the whole file out as the tool's arguments, so the content goes through the
-model's own output, and `contentBase64` suits small binary files.
+the server's inline limit, not Slack's file-size limit. Unless the operator
+enables path uploads (below), the tool accepts inline content only. An agent
+writes the whole file out as the tool's arguments, so the content goes through
+the model's own output, and `contentBase64` suits small binary files. Operators can separately enable the
+path uploads below, whose bytes never pass through the model.
 
 Optional `messageId` selects the thread root (the message's `thread=` value,
 or its `id=` when it has no `thread=`; in `fetch_history` and `fetch_thread`
 results, its `rootTs`). `title` names the
 file in Slack (defaulting to `filename`), and `comment` adds an initial
-comment. An optional argument given as JSON null or an empty string counts as
-not given. `SLACK_SEND_CHANNELS` and `SLACK_DISABLE_DMS` apply to uploads just
+comment. An argument given as JSON null counts as not given. Given as an empty
+string, `messageId`, `title` and `comment` count as not given too, and so does
+`path` with path uploads enabled (see Optional path uploads), but an empty
+`filename`, `content` or `contentBase64` counts as given and is refused, not
+passed over. `SLACK_SEND_CHANNELS` and `SLACK_DISABLE_DMS` apply to uploads just
 as they do to message sends.
 
 An upload runs in Slack's three steps: `files.getUploadURLExternal` gives an
@@ -156,6 +160,177 @@ an existing Slack app, reinstall the app to the workspace through Slack's
 OAuth flow so the installed token receives the new scope. Editing the app's
 scope list alone does not update the token. Without the scope, Slack refuses
 uploads with `missing_scope` in legacy mode; an explicit policy can refuse locally before Slack is called when files:write evidence is missing.
+
+### Optional path uploads
+
+Path uploads let an agent hand off an existing report, log or binary without
+reproducing its contents as text or base64 in the model's context. A `path` names
+a file on the **connector process's machine and filesystem**, which may differ
+from the host agent's machine. It does not upload a file from the agent's machine
+across a remote connector connection automatically.
+
+Path access is off unless the operator supplies `SLACK_PATH_UPLOADS` as JSON.
+There is no implicit boolean opt-in. Invalid policies, unreadable roots and
+missing platform/runtime support stop CLI startup with a sanitized refusal
+before Slack authentication. Path uploads require Linux or macOS; Windows is
+refused, with no fallback. Inline-only uploads are unchanged.
+
+| Policy key | Meaning |
+|------------|---------|
+| `mode` | Required: `restricted`, the only mode |
+| `directories` | Required: a nonempty array of existing absolute directory roots; multiple roots and root aliases are supported. Startup refuses `/`, `/proc` or anything under it, and a root that is or contains the connector's working or home directory; these checks go by path, not a complete list of unsafe roots (see below) |
+| `maxBytes` | Optional: integer bytes from 1 to 1,073,741,824; default 5,242,880 (5 MiB) |
+| `python` | Optional: absolute path of the Python 3.9+ interpreter to use, instead of the fixed locations below |
+
+Unknown policy keys are refused. An earlier version of this feature also took
+`{"mode":"unrestricted"}`, which let the agent read any file the connector's
+account can read. It is no longer supported: on a Slack connector, the agent
+acts on what anyone in its conversations writes, so that mode let any of them
+have it upload the connector's own Slack tokens (on Linux, from
+`/proc/self/environ`), keys or host configuration. A policy that names it stops
+startup with a refusal that says so, and is never read as inline-only or as
+restricted access.
+
+```sh
+# Read only through these directory capabilities.
+SLACK_PATH_UPLOADS='{"mode":"restricted","directories":["/srv/reports"]}' slack-mcpl --stdio
+```
+
+**Choose roots as you would choose what to post.** Any file under a root can
+be sent to any conversation the bot may write to (see `SLACK_SEND_CHANNELS`),
+at the request of anyone whose messages reach the agent. A root must not
+contain the connector's environment or secrets: not `/` or `/proc`, which hold
+`/proc/<pid>/environ` and with it the connector's Slack tokens, nor the
+connector's working or home directory or any directory above them (startup
+refuses these by path), nor a directory holding the connector's env file, token
+files, SSH keys or host configuration. Startup compares paths only, so it does
+not catch the same filesystems mounted elsewhere: a root must also not cover a
+procfs mount or a bind mount of the whole filesystem at another path (such as a
+container's `/host`), nor container secret mounts such as `/run/secrets` and
+`/var/run/secrets`. Prefer a directory made for the files to share, such as a
+reports directory; one below the working directory is fine.
+
+The tool doesn't name the roots to the agent: tell it which directories it may
+upload from, for example in its system prompt.
+
+Path uploads are capped at 5 MiB, as inline content is, unless the policy names
+`maxBytes`, a whole number of bytes from 1 to 1073741824 (1 GiB, Slack's own
+per-file limit):
+
+```sh
+SLACK_PATH_UPLOADS='{"mode":"restricted","directories":["/srv/reports"],"maxBytes":104857600}' slack-mcpl --stdio
+```
+
+`maxBytes` changes the cap for path uploads only. Inline content stays at 5 MiB:
+its bytes pass through the model's context, as text or base64 in the tool call,
+and that cap protects the context. A path's bytes never do; the model sends only
+the path. The tool's description states both limits. The whole file is held in
+memory during upload, potentially in multiple copies in Node and the Python
+worker. Budget memory accordingly for each concurrent upload; `maxBytes` is a
+per-file byte cap, not a total process-memory or concurrency limit.
+
+**The bytes must reach Slack within 10 s.** The POST of the file's bytes has a
+10 s timeout, and an upload's Slack requests go out only while their timeouts
+fit within 25 s of the call's arrival; the local read comes after the
+destination checks and uses part of that time. So the largest file that can go
+in practice is what the connector's link to Slack carries in about 10 s
+(roughly 60 MiB at 50 Mbit/s), whatever `maxBytes` allows; a larger file fails
+with a timeout and leaves an unshared file for rollback. The tool's description
+tells the agent so. Set `maxBytes` to what your uplink carries in that time.
+
+A read not finished 5 s after it started is refused, and nothing is uploaded.
+SIGKILL doesn't end a worker until its I/O returns, so a refused read's I/O may
+still be running: the reader keeps its roots open until its worker has exited.
+
+For an embedded server, the corresponding `SlackMcplServer` option is
+`pathUploads: {mode: 'restricted', directories: ['/srv/reports']}`. Leave the
+option unset to retain the inline-only tool; `{mode: 'unrestricted'}` throws, as
+at startup. The server holds a descriptor open for each root until
+`server.close()`, which refuses pending reads, kills their workers and releases
+the roots once no worker is left; call it when you are done with the server.
+Path uploads add `path` to `upload_file`: pass exactly one of `path`, `content`
+or `contentBase64`. `path` must be absolute; `filename` is optional for a path
+and defaults to its basename when omitted. An explicitly empty `filename` is
+refused, not defaulted. An empty `path` counts as not given: with `content` or
+`contentBase64` the inline content is uploaded, and a call that gives none of
+the three, an empty `path` alone included, is refused as giving no source.
+Inline content still needs an explicit `filename`. The tool is advertised as
+both `comms` and `files` when path access is enabled, and remains `comms` when
+inline-only.
+
+Configured roots must be existing absolute directories, and the connector
+account must be able to open each root and every directory above it for
+reading, not only search it; startup refuses a root that fails this. The
+connector canonicalizes them and pins directory descriptors at startup. A
+configured root may itself be an alias (a symlink, or a path through one) to
+its canonical directory. The alias is resolved once, at startup; a path given
+through it is read only while it still resolves to the pinned directory, so an
+alias re-pointed since, such as a release-style `current` link, is refused as
+a moved root, and restarting the connector pins its new target. When it pins
+a root, it walks the canonical path from `/` without following symlinks, checks
+that the walk reaches the pinned directory, and records that directory's
+descriptor path as the kernel reports it.
+
+Path uploads require **Python 3.9 or newer** and supported descriptor-path
+facilities on Linux or macOS. Without the policy's `python`, startup looks for
+it as `python3` in `/usr/bin`, `/bin`, `/usr/local/bin` and `/opt/homebrew/bin`,
+in that order, and uses the first that passes its check; each check may take up
+to 5 s. It does not search the connector's `PATH`. With `python`, startup checks
+only that interpreter and refuses the policy if it fails, without falling back.
+The interpreter produces every read's bytes, so it is trusted code for the
+directory boundary: name one that only the connector's account and
+administrators can modify. If none passes, startup refuses the policy. A static
+Python standard-library worker runs with `-I -S` in a clean environment,
+without a shell or connector credentials. It opens each component relative to
+a directory descriptor with `O_NOFOLLOW`. All symlinks below a configured root
+are refused, including ones that point back inside it. The parent connector
+never changes its working directory.
+
+The worker checks the pinned root's and the actual final file descriptor's
+paths against the path recorded when the root was pinned: once before reading,
+and again before returning any bytes. A root found at another path at either
+check is refused. It uses
+Linux `/proc` descriptor paths or macOS `F_GETPATH`; directory names or a cwd
+ancestry check alone do not establish the final file's containment. No content
+is returned unless the checks pass. Missing Python, unsupported platform/path
+facilities or verification failure refuses the read, with no downgrade to
+wider access. The worker refuses non-regular files, uses a nonblocking open so
+a FIFO cannot wait for a writer, and enforces the policy's limit (5 MiB unless
+`maxBytes` says otherwise) on the opened descriptor, including a bounded read
+if the file grows.
+
+The reader's refusals say whether calling again can help. One the agent can
+fix, such as a path outside the roots, a symlink below one or a file past the
+limit, says what to give or check instead, and a read that timed out names its
+5 s limit. Where the operator may be needed, as with a replaced root, a reader
+that can't start, a file the connector can't read or a limit to raise, the
+refusal says to ask whoever runs the connector. A root moved, removed or
+replaced since startup, or an alias re-pointed, is refused as such, not as an
+unreadable path, and a worker that ran out of descriptors or memory is refused
+as the connector's fault, which calling again may get past. None names a
+configured root or the refused path.
+
+Only the resulting bytes go to Slack, through the same three upload steps as
+inline content (`files.getUploadURLExternal`, a POST of the bytes to the URL it
+gives, `files.completeUploadExternal`). Slack isn't sent the path, but it is
+sent the filename, which defaults to the path's basename, and the title, which
+defaults to the filename; a filename or title given explicitly may contain the
+path itself. Inline-only uploads remain Node-only and require no Python
+runtime.
+
+The existing send-channel and DM guards run before the local read and are checked
+again by the adapter before upload. They restrict the Slack destination, while
+the configured roots govern local reads. Existing `files:write`, checkpoint
+and rollback behavior still applies; enabling paths does not grant a new Slack
+scope or bypass a denied destination.
+
+Pinned roots are directory capabilities, not immutable snapshots or an OS
+sandbox. Descriptor-path checks observe containment at the stated check points;
+they do not create an atomic, perpetual boundary during concurrent filesystem
+changes. File contents may change while being read. Path uploads do not
+isolate hard links, mounts inside a root or administrative renames. They also
+do not constrain a shell or another process with equivalent account/sudo
+access. Use OS account/filesystem permissions for those boundaries.
 
 ## Reply to a specific thread
 
@@ -478,13 +653,14 @@ skipped. These output limits are not per-window CPU or latency guarantees.
 
 ## Environment
 
-Switches take `true`/`false` (also `1`/`0`, `yes`/`no`); any other value stops the server, so a typo cannot leave a guard off.
+Boolean switches take `true`/`false` (also `1`/`0`, `yes`/`no`); any other value stops the server, so a typo cannot leave a guard off. `SLACK_PATH_UPLOADS` is a JSON policy, not a boolean switch.
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `SLACK_BOT_TOKEN` | yes | Bot token (`xoxb-…`) for Web API calls |
 | `SLACK_ACCESS_POLICY` | no | Complete JSON conversation/file policy; see below. Absent preserves legacy; empty or invalid stops startup |
 | `SLACK_APP_TOKEN` | yes | App-level token (`xapp-…`, `connections:write`) for Socket Mode |
+| `SLACK_PATH_UPLOADS` | no | Explicit JSON path policy: `{"mode":"restricted","directories":["/absolute/reports"]}`, with an optional `maxBytes` (default 5 MiB, at most 1 GiB) for path uploads only and an optional absolute `python`. Unset keeps inline-only uploads; Windows is refused. Needs Python 3.9+, the policy's `python` or else `python3` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (never from `PATH`), and Linux/macOS descriptor-path support; pins roots and refuses below-root symlinks. Any file under a root can be posted wherever the bot may write: `/`, `/proc` and a root containing the connector's working or home directory are refused, and no root should hold the connector's secrets or cover a procfs or whole-filesystem mount. The removed `{"mode":"unrestricted"}` stops startup. See [Optional path uploads](#optional-path-uploads) |
 | `SLACK_DM_USERS` | no | Comma-separated user-ID whitelist for DMs; others' DMs are dropped. Without an access policy it filters incoming DMs only, not group DMs, history reads or the conversation list. Set but naming no user is refused at startup |
 | `SLACK_SEND_CHANNELS` | no | Comma-separated conversation-ID allow-list for writes (send, upload, DM, edit, delete, reaction, and the host's `channels/publish`); write effects elsewhere are refused before reaching Slack (send_dm may open first to learn its exact destination). Other admitted conversations can be registered `inbound`, `list_channels` shows `writable: false`, and the first message the agent gets from one, addressed or not, carries a read-only note. A mention there is eligible only after access admission and successful delivery; whether it wakes is the host's policy. `send_dm` is refused before a DM is opened, and not offered, unless the list names a DM. In policy mode, Slack must first open the DM to return its exact ID; if that ID fails admission, the error reports the opened DM and that nothing was posted. Set but empty is refused at startup; the effective list is logged |
 | `SLACK_SUBSCRIBE_MEMBER_CHANNELS` | no | `true` makes ambient messages from member channels eligible, subject to access admission and successful delivery; membership alone does not bypass policy. `unsubscribe_channel` then mutes a conversation (`subscribe_channel` unmutes it) and `list_subscriptions` lists the muted ones. Takes `true` or `false` (also `1`/`0`, `yes`/`no`); unset is off, and any other value, empty included, stops startup |

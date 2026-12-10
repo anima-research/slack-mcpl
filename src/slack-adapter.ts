@@ -36,6 +36,7 @@ import {
   resolveSlackUserNames,
   fetchSlackHistory,
   classifyExtension,
+  SLACK_MAX_FILE_BYTES,
   reactionName,
   SLACK_CODE,
   SLACK_FAILED,
@@ -2195,6 +2196,14 @@ export class SlackAdapter {
     return policyFileRefs(files, channelId);
   }
 
+  /** An upload's write checks, the same as sendMessage's. A path upload makes
+   *  them before it reads the local file, and uploadFile makes them again
+   *  before its first step. */
+  async requireUploadDestination(channelId: string): Promise<void> {
+    await this.requireWritableConversation(channelId, 'files:write', 'Nothing was uploaded');
+    await this.assertNotDm(channelId, 'Nothing was uploaded');
+  }
+
   /** Upload a file into a conversation, in the three steps of Slack's
    *  working-with-files page: files.getUploadURLExternal gives an upload URL
    *  and the file's ID, the file's bytes go to that URL, and
@@ -2215,9 +2224,13 @@ export class SlackAdapter {
     channelId: string,
     file: { filename: string; data: Buffer; title?: string; comment?: string; threadTs?: string },
   ): Promise<{ fileId: string; shareTs?: string }> {
+    // Inline content is capped at 5 MiB and a path at the operator's limit
+    // before this; Slack's own per-file limit is the most either can be.
+    if (!Buffer.isBuffer(file.data) || file.data.byteLength > SLACK_MAX_FILE_BYTES) {
+      throw new Error('Nothing was uploaded: upload data must be a bounded Buffer');
+    }
     const refusalsBefore = this.tokenRefusalSeen.count;
-    await this.requireWritableConversation(channelId, 'files:write', 'Nothing was uploaded');
-    await this.assertNotDm(channelId, 'Nothing was uploaded');
+    await this.requireUploadDestination(channelId);
     const target = await this.web.files.getUploadURLExternal({ filename: file.filename, length: file.data.byteLength });
     const url = target.upload_url;
     const fileId = target.file_id;

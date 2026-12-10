@@ -1,5 +1,21 @@
 import { paginationSettings, PAGE_SETTINGS, type PaginationLimits } from './pagination.js';
 import { parseAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
+import { PathUploadReader, ROOT_REFUSED, UNRESTRICTED_REMOVED, WORKSPACE_ROOT_REFUSED, validatePathUploadPolicy, type PathUploadPolicy } from './upload-path.js';
+
+/** The reader's refusals that startup names as they are, in the variable's
+ *  terms; each is constant and echoes none of the operator's input. */
+const PATH_REFUSALS: Record<string, string> = {
+  [UNRESTRICTED_REMOVED]: 'SLACK_PATH_UPLOADS mode "unrestricted" is no longer supported: it let anyone who can address ' +
+    "the agent in Slack upload any file the connector's account can read, the connector's own Slack tokens included. " +
+    'Set {"mode":"restricted","directories":[...]} with only the directories to share, or unset SLACK_PATH_UPLOADS ' +
+    'for inline-only uploads',
+  [ROOT_REFUSED]: "SLACK_PATH_UPLOADS directories cannot be / or under /proc: those hold the connector's own environment, " +
+    'its Slack tokens included. Configure only the directories to share',
+  [WORKSPACE_ROOT_REFUSED]: "SLACK_PATH_UPLOADS directories cannot be or contain the connector's working or home " +
+    'directory, where env files and keys usually live. Configure a directory made for the files to share',
+};
+const pathRefusal = (err: unknown, otherwise: string) =>
+  err instanceof Error && Object.hasOwn(PATH_REFUSALS, err.message) ? PATH_REFUSALS[err.message]! : otherwise;
 
 /** Parse an operator switch. An absent value is off; a present value must
  *  say yes or no so a broken environment template cannot disable a guard. */
@@ -23,6 +39,7 @@ export interface StartupSettings {
   disableDms: boolean;
   subscribeMemberChannels: boolean;
   ackReaction: string | undefined;
+  pathUploads?: PathUploadPolicy;
 }
 
 export function startupSettings(
@@ -73,10 +90,27 @@ export function startupSettings(
     // With a policy, refusals never echo values (a pasted credential would otherwise reach stderr).
     return { refusal: accessPolicy ? (err as Error).message.replace(/, got .*$/s, '; value omitted') : (err as Error).message };
   }
+  let pathUploads: PathUploadPolicy | undefined;
+  if (env.SLACK_PATH_UPLOADS !== undefined) {
+    // Neither JSON errors nor filesystem diagnostics may echo operator input.
+    try { pathUploads = validatePathUploadPolicy(JSON.parse(env.SLACK_PATH_UPLOADS)); }
+    catch (err) {
+      return { refusal: pathRefusal(err, 'SLACK_PATH_UPLOADS must configure restricted mode with nonempty absolute directories, ' +
+        'optional maxBytes from 1 to 1073741824 and optional absolute python, as JSON') };
+    }
+    try {
+      // Check roots and runtime support before connectSlack can authenticate.
+      // The server owns its own pinned roots for its lifetime, not this probe.
+      new PathUploadReader(pathUploads).close();
+    } catch (err) {
+      return { refusal: pathRefusal(err, 'SLACK_PATH_UPLOADS requires Linux/macOS, Python 3.9+, descriptor-path support and readable directory roots') };
+    }
+  }
   const ackReaction = env.SLACK_ACK_REACTION?.replace(/:/g, '').trim() || undefined;
   return {
     settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction,
-      ...(accessPolicy ? { accessPolicy } : {}) },
+      ...(accessPolicy ? { accessPolicy } : {}),
+      ...(pathUploads === undefined ? {} : { pathUploads }) },
   };
 }
 
