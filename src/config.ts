@@ -1,6 +1,6 @@
 import { paginationSettings, PAGE_SETTINGS, type PaginationLimits } from './pagination.js';
 import { parseAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
-import { PathUploadReader, ROOT_REFUSED, UNRESTRICTED_REMOVED, validatePathUploadPolicy, type PathUploadPolicy } from './upload-path.js';
+import { PathUploadReader, ROOT_REFUSED, UNRESTRICTED_REMOVED, WORKSPACE_ROOT_REFUSED, validatePathUploadPolicy, type PathUploadPolicy } from './upload-path.js';
 
 /** The reader's refusals that startup names as they are, in the variable's
  *  terms; each is constant and echoes none of the operator's input. */
@@ -11,6 +11,8 @@ const PATH_REFUSALS: Record<string, string> = {
     'for inline-only uploads',
   [ROOT_REFUSED]: "SLACK_PATH_UPLOADS directories cannot be / or under /proc: those hold the connector's own environment, " +
     'its Slack tokens included. Configure only the directories to share',
+  [WORKSPACE_ROOT_REFUSED]: "SLACK_PATH_UPLOADS directories cannot be or contain the connector's working or home " +
+    'directory, where env files and keys usually live. Configure a directory made for the files to share',
 };
 const pathRefusal = (err: unknown, otherwise: string) =>
   err instanceof Error && Object.hasOwn(PATH_REFUSALS, err.message) ? PATH_REFUSALS[err.message]! : otherwise;

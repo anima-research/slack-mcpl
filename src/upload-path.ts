@@ -1,5 +1,6 @@
 import { constants, openSync, closeSync, fstatSync, realpathSync } from 'node:fs';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { MAX_ATTACHMENT_BYTES, SLACK_MAX_FILE_BYTES } from './content.js';
 
@@ -26,6 +27,21 @@ export const UNRESTRICTED_REMOVED = 'Path upload mode "unrestricted" is no longe
  *  tokens among it, under /proc/<pid>/environ. */
 export const ROOT_REFUSED = 'Path upload directories cannot be / or under /proc: those hold the connector\'s own ' +
   'environment, its Slack tokens included. Configure only the directories to share';
+/** A root at or above the connector's working or home directory: under an
+ *  MCPL host the working directory is the host's, where its `.env` and server
+ *  config usually live. A directory below either still passes (R2-1). */
+export const WORKSPACE_ROOT_REFUSED = "Path upload directories cannot be or contain the connector's working or home " +
+  'directory, where env files and keys usually live. Configure a directory made for the files to share';
+
+/** The real paths of the connector's working and home directories, each
+ *  left out if it can't be resolved. */
+function workspaceDirectories(): string[] {
+  const found: string[] = [];
+  for (const read of [() => process.cwd(), () => homedir()]) {
+    try { const path = read(); if (path) found.push(realpathSync(path)); } catch { /* unresolvable: nothing to protect */ }
+  }
+  return found;
+}
 
 /** `bytes` in MiB, for messages and the tool's description. */
 export function mebibytes(bytes: number): string {
@@ -314,12 +330,16 @@ export class PathUploadReader {
         if (this.python) break;
       }
       if (!this.python) throw new Error('Restricted uploads require Python 3.9+ and descriptor-path support');
+      const workspaces = workspaceDirectories();
       for (const directory of this.policy.directories) {
         const alias = resolve(directory);
         const canonical = realpathSync(alias);
         // A root of / reaches /proc/<pid>/environ: a plain directory, not a
         // symlink as /proc/self is, so the walk below the root takes it.
         if (canonical === '/' || canonical === '/proc' || canonical.startsWith('/proc/')) throw new PathUploadRefusal(ROOT_REFUSED);
+        if (workspaces.some((path) => path === canonical || path.startsWith(`${canonical}${sep}`))) {
+          throw new PathUploadRefusal(WORKSPACE_ROOT_REFUSED);
+        }
         // The worker opens every directory from / down to the root for
         // reading, so each must open that way, not only be searchable.
         for (let ancestor = dirname(canonical); ; ancestor = dirname(ancestor)) {

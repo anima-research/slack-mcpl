@@ -73,6 +73,21 @@ test('startup refuses a root of / or under /proc by name', { skip: process.platf
   }
 });
 
+test("startup refuses a root that contains the connector's working directory by name", t => {
+  const base = realpathSync(fixture(t)), host = join(base, 'private-host');
+  mkdirSync(join(host, 'reports'), { recursive: true });
+  const before = process.cwd(); process.chdir(host); t.after(() => process.chdir(before));
+  for (const directories of [[host], [join(host, 'reports'), base]]) {
+    const result = start(JSON.stringify({ mode: 'restricted', directories }));
+    assert.ok('refusal' in result);
+    assert.equal(result.refusal, "SLACK_PATH_UPLOADS directories cannot be or contain the connector's working or home " +
+      'directory, where env files and keys usually live. Configure a directory made for the files to share');
+    refused(result);
+  }
+  const allowed = start(JSON.stringify({ mode: 'restricted', directories: [join(host, 'reports')] }));
+  assert.ok('settings' in allowed);
+});
+
 test('startup checks existing directory roots and releases all probe descriptors', t => {
   const base = fixture(t), root = join(base, 'root'), file = join(base, 'private-file');
   mkdirSync(root); writeFileSync(file, 'private contents');

@@ -16,8 +16,11 @@
 - **Operators:** any file under a root can be posted to any conversation the
   bot may write to, at the request of anyone whose messages reach the agent.
   `/`, `/proc` and anything under `/proc` are refused as roots, since they hold
-  the connector's own environment and Slack tokens; no root should contain the
-  connector's env file, token files, keys or host configuration. There is no
+  the connector's own environment and Slack tokens, as is a root that is or
+  contains the connector's working or home directory, where a host's `.env`
+  usually lives. These checks compare paths: no root should contain the
+  connector's env file, token files, keys or host configuration, or cover a
+  procfs, whole-filesystem or container secret mount. There is no
   mode that reads outside the configured directories: a policy naming
   `"mode":"unrestricted"` stops startup with a refusal that says why. A root
   configured as an alias is resolved at startup; a path through an alias

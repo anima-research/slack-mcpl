@@ -161,6 +161,31 @@ for (const root of ['/', '/proc', `/proc/${process.pid}`, 'alias to /']) {
   });
 }
 
+for (const which of ['working', 'home'] as const) {
+  test(`a root that is or contains the connector's ${which} directory is refused; one below it passes`, (t) => {
+    const h = fixture(t), workspace = join(h.base, 'host'), below = join(workspace, 'reports');
+    mkdirSync(below, { recursive: true });
+    if (which === 'working') {
+      const before = process.cwd(); process.chdir(workspace); t.after(() => process.chdir(before));
+    } else {
+      const before = process.env.HOME; process.env.HOME = workspace;
+      t.after(() => { if (before === undefined) delete process.env.HOME; else process.env.HOME = before; });
+    }
+    const alias = join(h.base, 'host-alias'); symlinkSync(workspace, alias);
+    for (const directory of [workspace, h.base, alias, `${workspace}/`]) {
+      assert.throws(() => new PathUploadReader({ mode: 'restricted', directories: [directory] }), (error: Error) => {
+        assert.ok(error instanceof PathUploadRefusal);
+        assert.equal(error.message, "Path upload directories cannot be or contain the connector's working or home " +
+          'directory, where env files and keys usually live. Configure a directory made for the files to share');
+        return true;
+      });
+    }
+    reader(t, below);
+    // A sibling that merely shares the name's prefix is not an ancestor.
+    const sibling = join(h.base, 'ho'); mkdirSync(sibling); reader(t, sibling);
+  });
+}
+
 test('restricted paths reject siblings, traversal, NULs, relative paths, roots and every inner symlink', async (t) => {
   const h = fixture(t), r = reader(t, h.root);
   symlinkSync(join(h.root, 'file'), join(h.root, 'internal-link'));

@@ -178,7 +178,7 @@ refused, with no fallback. Inline-only uploads are unchanged.
 | Policy key | Meaning |
 |------------|---------|
 | `mode` | Required: `restricted`, the only mode |
-| `directories` | Required: a nonempty array of existing absolute directory roots; multiple roots and root aliases are supported. `/` and `/proc` or anything under it are refused |
+| `directories` | Required: a nonempty array of existing absolute directory roots; multiple roots and root aliases are supported. Startup refuses `/`, `/proc` or anything under it, and a root that is or contains the connector's working or home directory; these checks go by path, not a complete list of unsafe roots (see below) |
 | `maxBytes` | Optional: integer bytes from 1 to 1,073,741,824; default 5,242,880 (5 MiB) |
 | `python` | Optional: absolute path of the Python 3.9+ interpreter to use, instead of the fixed locations below |
 
@@ -200,10 +200,18 @@ SLACK_PATH_UPLOADS='{"mode":"restricted","directories":["/srv/reports"]}' slack-
 be sent to any conversation the bot may write to (see `SLACK_SEND_CHANNELS`),
 at the request of anyone whose messages reach the agent. A root must not
 contain the connector's environment or secrets: not `/` or `/proc`, which hold
-`/proc/<pid>/environ` and with it the connector's Slack tokens (startup refuses
-both), nor a directory holding the connector's env file, token files, SSH keys
-or host configuration. Prefer a directory made for the files to share, such as
-a reports directory.
+`/proc/<pid>/environ` and with it the connector's Slack tokens, nor the
+connector's working or home directory or any directory above them (startup
+refuses these by path), nor a directory holding the connector's env file, token
+files, SSH keys or host configuration. Startup compares paths only, so it does
+not catch the same filesystems mounted elsewhere: a root must also not cover a
+procfs mount or a bind mount of the whole filesystem at another path (such as a
+container's `/host`), nor container secret mounts such as `/run/secrets` and
+`/var/run/secrets`. Prefer a directory made for the files to share, such as a
+reports directory; one below the working directory is fine.
+
+The tool doesn't name the roots to the agent: tell it which directories it may
+upload from, for example in its system prompt.
 
 Path uploads are capped at 5 MiB, as inline content is, unless the policy names
 `maxBytes`, a whole number of bytes from 1 to 1073741824 (1 GiB, Slack's own
@@ -652,7 +660,7 @@ Boolean switches take `true`/`false` (also `1`/`0`, `yes`/`no`); any other value
 | `SLACK_BOT_TOKEN` | yes | Bot token (`xoxb-…`) for Web API calls |
 | `SLACK_ACCESS_POLICY` | no | Complete JSON conversation/file policy; see below. Absent preserves legacy; empty or invalid stops startup |
 | `SLACK_APP_TOKEN` | yes | App-level token (`xapp-…`, `connections:write`) for Socket Mode |
-| `SLACK_PATH_UPLOADS` | no | Explicit JSON path policy: `{"mode":"restricted","directories":["/absolute/reports"]}`, with an optional `maxBytes` (default 5 MiB, at most 1 GiB) for path uploads only and an optional absolute `python`. Unset keeps inline-only uploads; Windows is refused. Needs Python 3.9+, the policy's `python` or else `python3` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (never from `PATH`), and Linux/macOS descriptor-path support; pins roots and refuses below-root symlinks. Any file under a root can be posted wherever the bot may write: `/` and `/proc` are refused as roots, and no root should hold the connector's secrets. The removed `{"mode":"unrestricted"}` stops startup. See [Optional path uploads](#optional-path-uploads) |
+| `SLACK_PATH_UPLOADS` | no | Explicit JSON path policy: `{"mode":"restricted","directories":["/absolute/reports"]}`, with an optional `maxBytes` (default 5 MiB, at most 1 GiB) for path uploads only and an optional absolute `python`. Unset keeps inline-only uploads; Windows is refused. Needs Python 3.9+, the policy's `python` or else `python3` in `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` (never from `PATH`), and Linux/macOS descriptor-path support; pins roots and refuses below-root symlinks. Any file under a root can be posted wherever the bot may write: `/`, `/proc` and a root containing the connector's working or home directory are refused, and no root should hold the connector's secrets or cover a procfs or whole-filesystem mount. The removed `{"mode":"unrestricted"}` stops startup. See [Optional path uploads](#optional-path-uploads) |
 | `SLACK_DM_USERS` | no | Comma-separated user-ID whitelist for DMs; others' DMs are dropped. Without an access policy it filters incoming DMs only, not group DMs, history reads or the conversation list. Set but naming no user is refused at startup |
 | `SLACK_SEND_CHANNELS` | no | Comma-separated conversation-ID allow-list for writes (send, upload, DM, edit, delete, reaction, and the host's `channels/publish`); write effects elsewhere are refused before reaching Slack (send_dm may open first to learn its exact destination). Other admitted conversations can be registered `inbound`, `list_channels` shows `writable: false`, and the first message the agent gets from one, addressed or not, carries a read-only note. A mention there is eligible only after access admission and successful delivery; whether it wakes is the host's policy. `send_dm` is refused before a DM is opened, and not offered, unless the list names a DM. In policy mode, Slack must first open the DM to return its exact ID; if that ID fails admission, the error reports the opened DM and that nothing was posted. Set but empty is refused at startup; the effective list is logged |
 | `SLACK_SUBSCRIBE_MEMBER_CHANNELS` | no | `true` makes ambient messages from member channels eligible, subject to access admission and successful delivery; membership alone does not bypass policy. `unsubscribe_channel` then mutes a conversation (`subscribe_channel` unmutes it) and `list_subscriptions` lists the muted ones. Takes `true` or `false` (also `1`/`0`, `yes`/`no`); unset is off, and any other value, empty included, stops startup |
