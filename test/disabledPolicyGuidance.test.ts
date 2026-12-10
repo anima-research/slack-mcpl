@@ -21,10 +21,12 @@ test('policy refusals omit disabled list_channels, find_user and history tools',
   t.after(() => h.close());
   await initialize(h, false);
   const cases: Array<[string, object, RegExp]> = [
-    ['send_message', { channelId: 'bad', content: 'hi' }, /Invalid Slack conversation ID/],
+    // Each input refusal must keep its replacement guidance, not just drop the disabled pointer.
+    ['send_message', { channelId: 'bad', content: 'hi' }, /Invalid Slack conversation ID "bad"; copy channelId from an incoming channel message/],
     ['send_message', { channelId: 'C9', content: 'hi' }, /not allowed/],
-    ['send_dm', { userId: 'bad', content: 'hi' }, /Invalid Slack user ID/],
-    ['fetch_attachment', { channelId: 'C1', fileId: 'bad' }, /Invalid Slack file ID/],
+    ['send_dm', { userId: 'bad', content: 'hi' }, /Invalid Slack user ID .*; ask someone with Slack access for the user ID/],
+    ['fetch_attachment', { channelId: 'bad', fileId: 'F1' }, /Invalid Slack conversation ID "bad"; copy channelId from an incoming channel message/],
+    ['fetch_attachment', { channelId: 'C1', fileId: 'bad' }, /Invalid Slack file ID "bad"; use a fileId shown by a delivered message/],
   ];
   for (const [name, args, expected] of cases) {
     const text = await toolText(h, name, args);
