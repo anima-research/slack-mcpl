@@ -287,3 +287,15 @@ export function policySubscriptionTool(tool: ToolDefinition, policy: boolean): T
     'from there will still arrive.', 'from there remain eligible, subject to access admission and successful delivery.') };
   return tool;
 }
+
+/** Shared exact-name validation for environment and embedded-server callers;
+ *  `source` names the setting the caller passed, for the diagnostic. */
+export function validateDisabledTools(names: readonly string[], source = 'SLACK_DISABLED_TOOLS'): void {
+  const unknown = names.find(name => !toolDefinitions.some(tool => tool.name === name));
+  if (unknown !== undefined) {
+    throw new Error(
+      `${source} names an unknown tool: ${JSON.stringify(unknown)}; tools are ` +
+      toolDefinitions.map(tool => tool.name).join(', '),
+    );
+  }
+}
