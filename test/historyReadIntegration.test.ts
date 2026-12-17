@@ -78,12 +78,12 @@ test("a slip for a read's required argument is named as a slip, not as the argum
   assert.deepEqual(await tool(h, 'fetch_thread', {channelID: 'C1', threadTs: '1.0'}), {
     error: true,
     value: 'No messages were returned: fetch_thread takes no argument named channelID (did you mean channelId?). It takes ' +
-      'channelId, threadTs, limit, oldest, latest, cursor, maxScanned, maxBytes.',
+      'channelId, threadTs, limit, oldest, latest, cursor, maxScanned, maxBytes, reactors.',
   });
   assert.deepEqual(await tool(h, 'fetch_history', {channelid: 'C1'}), {
     error: true,
     value: 'No messages were returned: fetch_history takes no argument named channelid (did you mean channelId?). It takes ' +
-      'channelId, limit, oldest, latest, cursor, maxScanned, maxBytes, textContains, caseSensitive, authorIds.',
+      'channelId, limit, oldest, latest, cursor, maxScanned, maxBytes, textContains, caseSensitive, authorIds, reactors.',
   });
   assert.deepEqual(h.reads, []);
 });

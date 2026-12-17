@@ -208,7 +208,7 @@ test('Slack timestamp errors distinguish message targets from thread parents', (
 
 test('messaging receives addressed traffic without tools when its tools are disabled', async t => {
   // History and always-available tools may remain: only messaging's tools matter.
-  const disabledTools = ['send_message', 'reply_message', 'upload_file', 'send_dm', 'add_reaction', 'edit_message', 'delete_message'];
+  const disabledTools = ['send_message', 'reply_message', 'upload_file', 'send_dm', 'add_reaction', 'remove_reaction', 'edit_message', 'delete_message'];
   for (const disabled of [disabledTools, toolDefinitions.map(tool => tool.name)]) {
     const fake = fakeSlack();
     const h = connectHost(new SlackMcplServer(fake.slack, { disabledTools: disabled }));
@@ -314,7 +314,7 @@ test('ungrouped tools remain advertised and callable without tool-bearing featur
 
 for (const policy of [{ disableDms: true }, { sendChannels: ['C1'] }]) {
   test(`DM policy does not leave tool-free messaging dependent on tools: ${JSON.stringify(policy)}`, async t => {
-    const disabledTools = ['send_message', 'reply_message', 'upload_file', 'add_reaction', 'edit_message', 'delete_message'];
+    const disabledTools = ['send_message', 'reply_message', 'upload_file', 'add_reaction', 'remove_reaction', 'edit_message', 'delete_message'];
     const fake = fakeSlack(policy);
     const h = connectHost(new SlackMcplServer(fake.slack, { disabledTools }));
     t.after(() => h.close());
