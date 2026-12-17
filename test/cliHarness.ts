@@ -8,7 +8,7 @@ export function cliInvocation(vars: Record<string, string>, allowSlackStartup = 
     import { SocketModeClient } from '@slack/socket-mode';
     WebClient.prototype.apiCall = async (method) => {
       if (${allowSlackStartup}) {
-        if (method === 'auth.test') return { ok: true, user_id: 'UBOT', team: 'test' };
+        if (method === 'auth.test') return { ok: true, user_id: 'UBOT', bot_id: 'BSELF', team: 'test' };
         if (method === 'users.list') return { ok: true, members: [] };
       }
       console.error('Unexpected Slack API call: ' + method);

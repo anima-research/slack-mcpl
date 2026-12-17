@@ -55,7 +55,7 @@ export const SLACK_TAG_ONTOLOGY: TagOntology = {
   open: true,
 };
 
-export function buildFeatureSets(policy = false, disabledTools: readonly string[] = []): Record<string, FeatureSetDeclaration> {
+export function buildFeatureSets(policy = false, disabledTools: readonly string[] = [], botDelivery = false): Record<string, FeatureSetDeclaration> {
   const messagingUses: CapabilityPath[] = [
     ...(toolDefinitions.some(tool => featureSetForTool(tool.name) === MESSAGING_FEATURE_SET && !disabledTools.includes(tool.name))
       ? ['tools' as const] : []),
@@ -73,7 +73,8 @@ export function buildFeatureSets(policy = false, disabledTools: readonly string[
       // §8.1: what this server sent since a checkpoint can be undone
       // (state/rollback deletes the bot's own messages and uploaded files).
       rollback: true,
-      tagOntology: SLACK_TAG_ONTOLOGY,
+      tagOntology: botDelivery ? { ...SLACK_TAG_ONTOLOGY, coreTags: SLACK_TAG_ONTOLOGY.coreTags!.flatMap(tag =>
+        tag === 'chat:from-human' ? [tag, 'chat:from-bot'] : [tag]) } : SLACK_TAG_ONTOLOGY,
     },
     [TYPING_FEATURE_SET]: {
       description: 'Show typing as a status on a pending addressed thread',
@@ -87,7 +88,8 @@ export function buildFeatureSets(policy = false, disabledTools: readonly string[
       description:
         'Manage per-conversation ambient-message subscriptions (which conversations ' +
         'deliver non-mention messages for passive awareness). Mentions and DMs are ' +
-        (policy ? 'not affected by subscriptions; all delivery remains subject to access admission and successful forwarding.' : 'always delivered and are not affected by subscriptions.'),
+        (policy ? 'not affected by subscriptions; all delivery remains subject to access admission and successful forwarding.' :
+          botDelivery ? 'not affected by subscriptions; admission controls still apply.' : 'always delivered and are not affected by subscriptions.'),
       uses: ['tools'],
     },
   };
@@ -100,7 +102,7 @@ export function buildFeatureSets(policy = false, disabledTools: readonly string[
   return sets;
 }
 
-export function buildServerCapabilities(policy = false, disabledTools: readonly string[] = []): McplManifest {
+export function buildServerCapabilities(policy = false, disabledTools: readonly string[] = [], botDelivery = false): McplManifest {
   return {
     version: '0.5',
     pushEvents: true,
@@ -111,7 +113,7 @@ export function buildServerCapabilities(policy = false, disabledTools: readonly 
       incoming: true,
       typing: true,
     },
-    featureSets: buildFeatureSets(policy, disabledTools),
+    featureSets: buildFeatureSets(policy, disabledTools, botDelivery),
   };
 }
 

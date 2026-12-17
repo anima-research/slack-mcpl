@@ -1,9 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { cliInvocation } from './cliHarness.js';
 import { toolDefinitions } from '../src/tools.js';
 import { startupSettings } from '../src/config.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+/** Start the CLI as an operator would, with tokens Slack would reject, so
+ *  whatever it reports instead of an API error was checked before connecting.
+ *  The test's own SLACK_* variables are left out. */
+function startWithAuth(vars: Record<string, string>, auth?: Record<string, unknown>) {
+  // Preload production clients with a local auth answer. Any unexpected Web API
+  // call fails rather than contacting Slack; no Socket Mode connection starts.
+  const preload = auth === undefined ? [] : ['--import', 'data:text/javascript,' + encodeURIComponent(`
+    import { WebClient } from ${JSON.stringify(import.meta.resolve('@slack/web-api'))};
+    import { SocketModeClient } from ${JSON.stringify(import.meta.resolve('@slack/socket-mode'))};
+    import { SlackMcplServer } from ${JSON.stringify(new URL('../src/server.ts', import.meta.url).href)};
+    import { SlackAdapter } from ${JSON.stringify(new URL('../src/slack-adapter.ts', import.meta.url).href)};
+    WebClient.prototype.apiCall = async function(method) {
+      if (method !== 'auth.test') throw new Error('Unexpected API call: ' + method);
+      return ${JSON.stringify(auth)};
+    };
+    SocketModeClient.prototype.start = async function() {};
+    SlackMcplServer.prototype.serve = async function() {};
+    SlackAdapter.prototype.stop = async function() {};
+  `)];
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !key.toUpperCase().startsWith('SLACK_') && !['NODE_DEBUG', 'NODE_DEBUG_NATIVE', 'NODE_OPTIONS'].includes(key.toUpperCase())) env[key] = value;
+  }
+  return spawnSync(process.execPath, ['--import', 'tsx', ...preload, 'src/index.ts', '--stdio'], {
+    cwd: root,
+    env: { ...env, SLACK_BOT_TOKEN: 'xoxb-0-test', SLACK_APP_TOKEN: 'xapp-0-test', ...vars },
+    input: '',
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+}
 
 /** Start the CLI with no inherited SLACK_* settings or real Slack traffic. */
 function startWith(vars: Record<string, string>, allowSlackStartup = false) {
@@ -67,6 +102,7 @@ test('startup reads every setting from the command line and the environment', ()
       disableDms: true,
       subscribeMemberChannels: true,
       ackReaction: 'eyes',
+      botMessages: undefined,
     },
   });
 });
@@ -102,6 +138,38 @@ test('a SLACK_DM_USERS that names no user is refused with one line, DMs on or of
   const unset = startupSettings(['--stdio'], tokens);
   assert.ok('settings' in unset, JSON.stringify(unset));
   assert.equal(unset.settings.dmUsers, undefined);
+});
+
+test('invalid bot policy stops startup with one line before connecting', () => {
+  const run = startWithAuth({ SLACK_BOT_MESSAGES: 'true' });
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, '');
+  assert.equal(run.stderr, 'SLACK_BOT_MESSAGES must be all or a comma-separated list of bot/user IDs; invalid entry 1: expected a bot/user ID; use uppercase B/U/W-prefixed IDs (for example B123 or U456), or unset it to restore the legacy bot-event filter\n');
+});
+
+test('missing bot self identity gives an actionable one-line startup refusal', () => {
+  for (const auth of [{ ok: true, user_id: 'UBOT' }, { ok: true, bot_id: 'BSELF' }]) {
+    const run = startWithAuth({ SLACK_BOT_MESSAGES: 'all' }, auth);
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.match(run.stderr, /auth\.test.*bot_id.*user_id/);
+    assert.match(run.stderr, /unset SLACK_BOT_MESSAGES/);
+    assert.ok(!run.stderr.includes('Fatal error'));
+    assert.match(run.stderr, /^[^\n]+\n$/, 'exactly one line');
+  }
+});
+
+test('startup policy log preserves unset output and reports opted-in policies', () => {
+  for (const [vars, expected] of [
+    [{}, 'DMs: on'],
+    [{ SLACK_BOT_MESSAGES: 'all' }, 'bot messages: all'],
+    [{ SLACK_BOT_MESSAGES: 'B1,U2' }, 'bot messages: only B1, U2'],
+  ] as const) {
+    const run = startWithAuth(vars, { ok: true, user_id: 'UBOT', bot_id: 'BSELF', team: 'example' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(run.stderr.includes(expected), run.stderr);
+    if (!vars.SLACK_BOT_MESSAGES) assert.ok(!run.stderr.includes('bot messages:'), run.stderr);
+  }
 });
 
 test('empty disabled-tools restrictions fail before contacting Slack', () => {
