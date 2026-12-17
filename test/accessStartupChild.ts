@@ -46,6 +46,8 @@ WebClient.prototype.apiCall = async function (name: string, args?: Record<string
 SocketModeClient.prototype.start = async function (): Promise<any> {
   if (scenario.fatalStart) throw new Error('synthetic startup failure');
   activeSocket = this;
+  // After startup parsed the environment: a server falling back to it would see this.
+  if (scenario.envAfterStart) Object.assign(process.env, scenario.envAfterStart);
   console.error('A4_SOCKET_START');
   // The first event must already be subject to the constructed policy.
   this.emit('message', { event: { type: 'message', channel: 'C2', user: 'U1', ts: '2.0', text: 'early' }, ack: async () => {} });

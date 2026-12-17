@@ -100,7 +100,7 @@ export async function nonJsonSlackApiUrl(
 
 function fakeWeb(
   posts: unknown[], reactions: string[], uploads: unknown[], deletedMessages: unknown[], deletedFiles: string[], uploadsBegun: unknown[],
-  reads: string[], statuses: string[],
+  reads: string[], statuses: string[], historyCalls: HistoryCall[],
   dms: Array<{ id: string; user: string }> = [],
   displayNames: Record<string, string> = {},
   channelName = 'general',
@@ -133,6 +133,7 @@ function fakeWeb(
         return { channel: { id: 'D1' } };
       },
       async history({ channel, limit, cursor, latest, oldest, inclusive }) {
+        historyCalls.push({ channel, limit, latest });
         reads.push(`history:${channel}`);
         // Page as Slack does, so a read that under-asks or stops early shows.
         const all = historyMessages.filter((m) =>
@@ -209,11 +210,21 @@ function fakeWeb(
   };
 }
 
+export interface HistoryCall {
+  channel: unknown;
+  limit: unknown;
+  latest: unknown;
+}
+
 export interface HarnessOptions {
   sendChannels?: string[];
   disableDms?: boolean;
   ackReaction?: string;
   subscribeMemberChannels?: boolean;
+  backscrollLimit?: number;
+  /** Server class to build; freshServerModule() gives one whose
+   *  SLACK_BACKSCROLL_LIMIT fallback has not been read in this process. */
+  Server?: typeof SlackMcplServer;
   /** What the host answers to push/event (default true). */
   pushAccepted?: boolean;
   /** DMs conversations.list returns besides C1. */
@@ -242,6 +253,8 @@ export interface Harness {
   reads: string[];
   /** assistant.threads.setStatus calls: channel:thread:status. */
   statuses: string[];
+  /** Exact conversations.history arguments received by Slack. */
+  historyCalls: HistoryCall[];
   /** files.completeUploadExternal's calls, each a shared upload. */
   uploads: unknown[];
   /** files.getUploadURLExternal's calls, each an upload's first step. */
@@ -259,15 +272,16 @@ export function fakeSlack(opts: HarnessOptions = {}) {
   const reactions: string[] = [];
   const reads: string[] = [];
   const statuses: string[] = [];
+  const historyCalls: HistoryCall[] = [];
   const uploads: unknown[] = [];
   const uploadsBegun: unknown[] = [];
   const deletedMessages: unknown[] = [];
   const deletedFiles: string[] = [];
   const slack = new SlackAdapter(
-    fakeWeb(posts, reactions, uploads, deletedMessages, deletedFiles, uploadsBegun, reads, statuses, opts.dms, opts.displayNames, opts.channelName, opts.historyMessages), socket, 'UBOT', 'acme',
+    fakeWeb(posts, reactions, uploads, deletedMessages, deletedFiles, uploadsBegun, reads, statuses, historyCalls, opts.dms, opts.displayNames, opts.channelName, opts.historyMessages), socket, 'UBOT', 'acme',
     undefined, opts.sendChannels, opts.disableDms, opts.ackReaction, opts.scopes,
   );
-  return { slack, socket, posts, reactions, reads, statuses, uploads, uploadsBegun, deletedMessages, deletedFiles };
+  return { slack, socket, posts, reactions, reads, statuses, historyCalls, uploads, uploadsBegun, deletedMessages, deletedFiles };
 }
 
 /** Answer the server's requests on `host` as an MCPL host would; returns the
@@ -320,11 +334,19 @@ export function connectHost(server: SlackMcplServer, opts: HarnessOptions = {}) 
   };
 }
 
+let serverModuleInstance = 0;
+/** A separate server module instance, so its process-wide
+ *  SLACK_BACKSCROLL_LIMIT fallback is read afresh. */
+export function freshServerModule(): Promise<typeof import('../src/server.js')> {
+  return import(`../src/server.js?backscroll-limit-test=${serverModuleInstance++}`);
+}
+
 export function harness(opts: HarnessOptions = {}): Harness {
-  const { slack, socket, posts, reactions, reads, statuses, uploads, uploadsBegun, deletedMessages, deletedFiles } = fakeSlack(opts);
-  const server = new SlackMcplServer(slack, { subscribeMemberChannels: opts.subscribeMemberChannels });
+  const { slack, socket, posts, reactions, reads, statuses, historyCalls, uploads, uploadsBegun, deletedMessages, deletedFiles } = fakeSlack(opts);
+  const Server = opts.Server ?? SlackMcplServer;
+  const server = new Server(slack, { subscribeMemberChannels: opts.subscribeMemberChannels, backscrollLimit: opts.backscrollLimit });
   const { host, hostSaw, served, close } = connectHost(server, opts);
-  return { server, socket, host, hostSaw, posts, reactions, reads, statuses, uploads, uploadsBegun, deletedMessages, deletedFiles, served, close };
+  return { server, socket, host, hostSaw, posts, reactions, reads, statuses, historyCalls, uploads, uploadsBegun, deletedMessages, deletedFiles, served, close };
 }
 
 export async function initialize(h: { host: McplConnection }, mcpl: boolean) {

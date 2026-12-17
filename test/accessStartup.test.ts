@@ -217,3 +217,26 @@ test('real startup forwards the backscroll page ceiling through connectSlack', a
   assert.equal((h.stderr().match(/"name":"conversations.history"/g) ?? []).length, 2);
 
 });
+
+test('real startup passes the parsed backscroll limit to the server', async t => {
+  // The environment says 7 by the first delivery, so only the forwarded 0 reads no history.
+  const h = await running(t, false, { ...policyEnv(policy), SLACK_BACKSCROLL_LIMIT: '0' },
+    { backscroll: true, envAfterStart: { SLACK_BACKSCROLL_LIMIT: '7' } });
+  assert.match(h.stderr(), /^\[slack-mcpl\] backscroll: off$/m);
+  await initialize(h, true);
+  await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+  await until(() => h.requests.some(r => r.method === method.CHANNELS_REGISTER), 'registration');
+  await h.host.sendRequest('tools/call', { name: 'find_user', arguments: { query: 'directory' } });
+  await until(() => h.requests.some(r => r.method === method.PUSH_EVENT), 'first addressed delivery');
+  const push = h.requests.find(r => r.method === method.PUSH_EVENT)!;
+  assert.match(JSON.stringify(push.params), /backscroll/);
+  assert.doesNotMatch(JSON.stringify(push.params), /<backscroll/);
+  assert.doesNotMatch(h.stderr(), /"name":"conversations.history"/);
+});
+
+test('real startup with a policy refuses an invalid backscroll limit without echoing it', () => {
+  const call = invocation({ ...policyEnv(policy), SLACK_BACKSCROLL_LIMIT: 'not-a-limit' }, ['--stdio']);
+  const refused = spawnSync(process.execPath, call.args, { ...call.options, input: '', encoding: 'utf8', timeout: 15000 });
+  assert.equal(refused.status, 1, refused.stderr); assert.equal(refused.stdout, '');
+  assert.equal(refused.stderr, 'SLACK_BACKSCROLL_LIMIT must be an integer from 0 to 1000 (0 turns automatic backscroll off); value omitted\n');
+});
