@@ -1,5 +1,6 @@
 import { paginationSettings, PAGE_SETTINGS, type PaginationLimits } from './pagination.js';
 import { parseAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
+import { toolDefinitions, validateDisabledTools } from './tools.js';
 
 /** Parse automatic backscroll once at startup; only decimal digits are accepted. */
 export function parseBackscrollLimit(raw: string | undefined): number {
@@ -30,6 +31,8 @@ export interface StartupSettings {
   appToken: string;
   dmUsers: string[] | undefined;
   sendChannels: string[] | undefined;
+  /** Present only when SLACK_DISABLED_TOOLS is set, which then names at least one tool. */
+  disabledTools?: string[];
   disableDms: boolean;
   subscribeMemberChannels: boolean;
   ackReaction: string | undefined;
@@ -75,6 +78,16 @@ export function startupSettings(
   if (env.SLACK_SEND_CHANNELS !== undefined && sendChannels!.length === 0) {
     return { refusal: 'SLACK_SEND_CHANNELS is set but names no conversation; unset it to ' + (accessPolicy ? 'remove this additional write restriction' : 'allow writing anywhere') };
   }
+  const disabledTools = [...new Set(list(env.SLACK_DISABLED_TOOLS) ?? [])];
+  if (env.SLACK_DISABLED_TOOLS !== undefined && disabledTools.length === 0) {
+    // With a policy, refusals never echo values (as for the switches below).
+    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool${accessPolicy ? '; value omitted' : `: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}`}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
+  }
+  try {
+    validateDisabledTools(disabledTools);
+  } catch (err) {
+    return { refusal: accessPolicy ? (err as Error).message.replace(/: ".*"; tools are /s, '; value omitted; tools are ') : (err as Error).message };
+  }
   let backscrollLimit: number;
   let disableDms: boolean;
   let subscribeMemberChannels: boolean;
@@ -88,7 +101,7 @@ export function startupSettings(
   }
   const ackReaction = env.SLACK_ACK_REACTION?.replace(/:/g, '').trim() || undefined;
   return {
-    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction, backscrollLimit,
+    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, ...(env.SLACK_DISABLED_TOOLS !== undefined ? { disabledTools } : {}), disableDms, subscribeMemberChannels, ackReaction, backscrollLimit,
       ...(accessPolicy ? { accessPolicy } : {}) },
   };
 }

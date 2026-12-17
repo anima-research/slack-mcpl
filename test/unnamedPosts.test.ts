@@ -40,9 +40,14 @@ type Result = { isError?: boolean; content: { text: string }[]; state?: { checkp
 
 /** A server with slack.messaging active, whose posts get `posts` in turn. */
 async function server(t: { after(fn: () => unknown): void }, ...posts: SlackApiAnswer[]) {
+  return serverWith(t, [], ...posts);
+}
+
+/** As server(), with the operator's disabled tools. */
+async function serverWith(t: { after(fn: () => unknown): void }, disabledTools: string[], ...posts: SlackApiAnswer[]) {
   api.answerFor('chat.postMessage', ...posts);
   t.after(() => api.answerFor('chat.postMessage'));
-  const h = connectHost(new SlackMcplServer(new SlackAdapter(client as unknown as SlackWebLike, socket, 'UBOT', 'acme')));
+  const h = connectHost(new SlackMcplServer(new SlackAdapter(client as unknown as SlackWebLike, socket, 'UBOT', 'acme'), { disabledTools }));
   t.after(() => h.close());
   await initialize(h, true);
   await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
@@ -311,4 +316,62 @@ test('a publish whose answer names no message is answered as any publish whose o
     back.reason ?? '',
     /^Rolled back \(0\/2 messages deleted\)\. May remain: a message in C1 whose id this server doesn't know; a message in C1 whose id this server doesn't know\./,
   );
+});
+
+for (const disabled of ['fetch_history', 'fetch_thread', 'delete_message']) {
+  for (const thread of [false, true]) {
+    test(`unnamed rollback requires a location-specific manual check for thread=${thread}, disabled=${disabled}`, async t => {
+      api.answerFor('chat.postMessage', named, unnamed);
+      t.after(() => api.answerFor('chat.postMessage'));
+      const h = connectHost(new SlackMcplServer(
+        new SlackAdapter(client as unknown as SlackWebLike, socket, 'UBOT', 'acme'),
+        { disabledTools: [disabled] },
+      ));
+      t.after(() => h.close());
+      await initialize(h, true);
+      await h.host.sendRequest(method.FEATURE_SETS_UPDATE, { effectiveCapabilities: FULL_GRANT });
+      const first = await h.host.sendRequest('tools/call', {
+        name: 'send_message', arguments: { channelId: 'C1', content: 'before' },
+      }) as Result;
+      const post = await h.host.sendRequest('tools/call', {
+        name: thread ? 'reply_message' : 'send_message',
+        arguments: { channelId: 'C1', messageId: '1.1', content: 'unknown' },
+      }) as Result;
+      assert.equal(post.isError, true);
+      const result = await h.host.sendRequest(method.STATE_ROLLBACK, {
+        featureSet: MESSAGING_FEATURE_SET, checkpoint: first.state!.checkpoint,
+      }) as { reason: string };
+      assert.match(result.reason, thread
+        ? /manually check Slack for the possible post in C1 in thread 1\.1, recorded by this server at /
+        : /manually check Slack for the possible post in C1 among top-level messages, recorded by this server at /);
+      assert.match(result.reason, /cannot identify it, so do not delete messages based on this notice/);
+      assert.doesNotMatch(result.reason, /fetch_history|fetch_thread|delete_message|locate and delete/);
+      assert.doesNotMatch(result.reason, new RegExp(disabled));
+    });
+  }
+}
+
+test('mixed unnamed posts and replies get location-specific rollback remedies', async t => {
+  const { call, rollback } = await serverWith(t, ['fetch_thread'], named, unnamed, unnamed);
+  const first = await call('send_message', { channelId: 'C1', content: 'before' });
+  await call('send_message', { channelId: 'C1', content: 'top-level' });
+  await call('reply_message', { channelId: 'C1', messageId: '1.1', content: 'reply' });
+  const result = await rollback(first.state!.checkpoint);
+  assert.match(result.reason!, /manually check Slack for each possible post: in C1 among top-level messages, recorded by this server at \S+; in C1 in thread 1\.1, recorded by this server at /);
+});
+
+test('each unnamed post gets its own manual check with conversation and record time', async t => {
+  const { call, rollback } = await serverWith(t, ['delete_message'], named, unnamed, unnamed, unnamed, unnamed);
+  const first = await call('send_message', { channelId: 'C1', content: 'before' });
+  await call('send_message', { channelId: 'C1', content: 'top-level one' });
+  await call('send_message', { channelId: 'C2', content: 'top-level two' });
+  await call('reply_message', { channelId: 'C1', messageId: '1.1', content: 'reply one' });
+  await call('reply_message', { channelId: 'C1', messageId: '1.1', content: 'reply two' });
+  const reason = (await rollback(first.state!.checkpoint)).reason!;
+  const at = String.raw`recorded by this server at \d{4}-\d\d-\d\dT[\d:.]+Z`;
+  assert.match(reason, /manually check Slack for each possible post: /);
+  assert.match(reason, new RegExp(`in C1 among top-level messages, ${at}`));
+  assert.match(reason, new RegExp(`in C2 among top-level messages, ${at}`));
+  assert.equal(reason.match(new RegExp(`in C1 in thread 1\\.1, ${at}`, 'g'))?.length, 2);
+  assert.match(reason, /this server cannot identify them, so do not delete messages based on this notice/);
 });

@@ -34,9 +34,10 @@ import { accessContextMessage } from './access-policy.js';
  * errors may be rewritten into operation-specific guidance.
  */
 import { SlackAccessDenied, SlackAccessInputError, SlackScopeEvidenceError } from './access-policy.js';
+import { guidance, toolHint } from './tool-guidance.js';
 import { ErrorCode } from '@slack/web-api';
 import { connectionNeverMade, reactionName, SLACK_FAILED } from './content.js';
-import { NOTHING_RETURNED, PARENT_IDS, TS_FORM } from './history-read.js';
+import { NOTHING_RETURNED, PARENT_IDS, TS_FORM, authorIdSource, readerIdSources } from './history-read.js';
 import {
   CALL_SECONDS,
   NoReadableConversations,
@@ -57,6 +58,7 @@ import {
  *  host's publish, and the arguments it names Slack's objects by. */
 export interface SlackCall {
   tool: string;
+  toolEnabled?: (name: string) => boolean;
   args: Record<string, unknown>;
 }
 
@@ -139,13 +141,16 @@ function policyPermissions(text: string): string {
 }
 
 export function explainSlackError(err: unknown, call: SlackCall): string {
+  const enabled = call.toolEnabled ?? (() => true);
   const post = call.tool === 'send_dm' ? postLeftBy(err) : undefined;
   if (post?.policy) {
     // Effect provenance, not the caller's user ID, names the opened DM. This
     // branch covers every unknown post outcome, including malformed answers.
-    return post.historyReadable
+    return post.historyReadable && enabled('fetch_history')
       ? `DM ${post.channelId} was opened: the message may have been sent. Before retrying, check with fetch_history on ${post.channelId}; do not resend if it arrived. If this host does not offer fetch_history, ask the recipient or whoever runs this host to inspect Slack instead.`
-      : `DM ${post.channelId} was opened: the message may have been sent. No check available with send_dm's scopes can confirm whether it arrived. Before retrying, ask the recipient or whoever runs this host to inspect Slack for this message; do not resend until they confirm it is absent.`;
+      : `DM ${post.channelId} was opened: the message may have been sent. ${post.historyReadable
+        ? "This server's operator has disabled the history read that could confirm whether it arrived."
+        : "No check available with send_dm's scopes can confirm whether it arrived."} Before retrying, ask the recipient or whoever runs this host to inspect Slack for this message; do not resend until they confirm it is absent.`;
   }
   const left = call.tool === 'upload_file' ? fileLeftByUpload(err) : undefined;
   if (left?.policy) {
@@ -157,7 +162,7 @@ export function explainSlackError(err: unknown, call: SlackCall): string {
       .replace(/^:\s*/, '')
       .replace(/^[a-z]/, initial => initial.toUpperCase());
     const outcome = left.mayHaveShared ? 'Upload outcome is unknown' : 'Upload did not complete';
-    return `${outcome}. File ${JSON.stringify(left.fileId)} may remain${left.mayHaveShared ? ' and may have been shared' : ' but was not shared'}. ${detail} ${left.mayHaveShared ? `Check ${typeof call.args.messageId === 'string' && call.args.messageId.trim() ? 'fetch_thread for the parent message ' + JSON.stringify(call.args.messageId) : 'fetch_history'} in conversation ${JSON.stringify(call.args.channelId)} before retrying to avoid duplicate uploads. If this host does not offer that tool or the history permission is missing, ask whoever runs this host to inspect Slack instead. ` : ''}${left.mayHaveShared ? 'If inspection confirms the upload succeeded, keep it; do not remove it or upload a duplicate. If it did not succeed, ask whoever runs this host to inspect and remove unwanted residue by ID.' : 'Ask whoever runs this host to inspect and remove that file by ID.'} File deletion removes all its shares. Rollback cleanup still requires current conversation association.`;
+    return `${outcome}. File ${JSON.stringify(left.fileId)} may remain${left.mayHaveShared ? ' and may have been shared' : ' but was not shared'}. ${detail} ${left.mayHaveShared ? uploadCheck(call, enabled) : ''}${left.mayHaveShared ? 'If inspection confirms the upload succeeded, keep it; do not remove it or upload a duplicate. If it did not succeed, ask whoever runs this host to inspect and remove unwanted residue by ID.' : 'Ask whoever runs this host to inspect and remove that file by ID.'} File deletion removes all its shares. Rollback cleanup still requires current conversation association.`;
   }
   if (err instanceof SlackAccessDenied) {
     // A frozen denial carries its operation context out of band.
@@ -176,7 +181,7 @@ export function explainSlackError(err: unknown, call: SlackCall): string {
     const outcome = NOT_DONE[call.tool] ?? 'Nothing was done';
     const hasOutcome = text.startsWith(`${outcome}:`) || /^[^:]{0,120}\b(?:nothing was|no [a-z]+ (?:was|were))\b[^:]*:/i.test(text);
     const remedy = /refresh (?:reported )?permissions|restart/.test(text) ? ''
-      : '. Slack scope metadata could not be verified. list_channels can refresh Slack-reported permission evidence. If it remains unavailable, ask whoever runs this host to refresh the permissions or restart.';
+      : `. Slack scope metadata could not be verified. ${enabled('list_channels') ? 'list_channels can refresh Slack-reported permission evidence. If it remains unavailable, ask' : 'Ask'} whoever runs this host to refresh the permissions or restart.`;
     return `${hasOutcome ? '' : `${outcome}: `}${text}${remedy}`;
   }
   // A read that fails returns nothing, so a failure of one that nothing below
@@ -186,6 +191,16 @@ export function explainSlackError(err: unknown, call: SlackCall): string {
   const why = explanation(err, call) ?? unexplained;
   const explained = why && !(accessContextMessage(err) && text.includes(why)) ? `${text}\n\n${accessContextMessage(err) ? oneOutcome(text, why) : why}` : text;
   return explained;
+}
+
+/** How to check an uncertain policy upload before retrying, with only an enabled history tool. */
+function uploadCheck(call: SlackCall, enabled: (name: string) => boolean): string {
+  const parent = typeof call.args.messageId === 'string' && call.args.messageId.trim() ? call.args.messageId : undefined;
+  const tool = parent ? 'fetch_thread' : 'fetch_history';
+  const where = `conversation ${JSON.stringify(call.args.channelId)}`;
+  return enabled(tool)
+    ? `Check ${parent ? `fetch_thread for the parent message ${JSON.stringify(parent)}` : 'fetch_history'} in ${where} before retrying to avoid duplicate uploads. If this host does not offer that tool or the history permission is missing, ask whoever runs this host to inspect Slack instead. `
+    : `Before retrying, ask whoever runs this host to inspect Slack in ${where} to avoid duplicate uploads. `;
 }
 
 /** Policy context already states the outcome; the explanation keeps only its
@@ -202,6 +217,10 @@ function oneOutcome(text: string, why: string): string {
 }
 
 function explanation(err: unknown, call: SlackCall, policyUploadDetail = false): string | undefined {
+  const enabled = call.toolEnabled ?? (() => true);
+  // Interpolated IDs are data, not tool references; pass explicit dependencies for them.
+  const hint = (text: string, fallback = '', tools?: string[]) =>
+    tools ? (tools.every(enabled) ? text : fallback) : toolHint(text, enabled, fallback);
   const e = err as {
     code?: unknown;
     retryAfter?: number;
@@ -255,9 +274,9 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       ? `${lead}: Slack is rate-limiting this kind of call for the workspace.${tryAgain}${startsOver("Slack's limit")}`
       : `${lead}: Slack is rate-limiting this kind of call for the workspace, and asks to wait ${seconds} ` +
         `second${seconds === 1 ? '' : 's'} before trying again.${startsOver("Slack's limit")}`;
-  const invite =
+  const invite = guidance(
     "Someone in that conversation has to invite the bot (in Slack, /invite and the bot's name); until then, " +
-    "calling again gets the same answer. list_channels shows the conversations it's in.";
+    "calling again gets the same answer.", hint("list_channels shows the conversations it's in."));
   /** A write whose outcome is unknown, and how to check it before trying again. */
   const unknown = (cause: string, note = ''): string => {
     if (POSTS.has(call.tool)) {
@@ -265,17 +284,25 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       // channel, so a reply is looked for in its thread.
       // Policy mode knows whether this token could read the history at all.
       const left = postLeftBy(err);
-      const where = left?.policy && left.historyReadable === false
+      const noGrant = left?.policy && left.historyReadable === false;
+      // Without list_channels, send_dm's recorded DM id still lets fetch_history check.
+      const dm = !channel && !enabled('list_channels') ? left?.channelId : undefined;
+      const where = noGrant
         ? `Slack directly, or ask someone in ${conversation} or whoever runs this host to (this bot lacks the history grant fetch_history needs)`
+        : dm
+        ? `fetch_history for DM ${dm}`
         : !channel
         ? "the DM's history (list_channels shows its id, and fetch_history its messages)"
         : thread
           ? `fetch_thread for the thread under message ${thread} in ${conversation}`
           : `fetch_history for ${conversation}`;
+      const check = hint(where, 'the conversation in Slack (ask someone with access)',
+        // The no-grant text names fetch_history, so a threaded post checks it too.
+        dm ? ['fetch_history'] : !channel ? ['list_channels', 'fetch_history'] : thread ? ['fetch_thread', ...(noGrant ? ['fetch_history'] : [])] : ['fetch_history']);
       if (call.tool === 'upload_file') {
         if (policyUploadDetail) return `${cause}${note}.`;
         return (
-          `${cause}, so whether the file was shared is unknown${note}. Check ${where} before uploading again, so ` +
+          `${cause}, so whether the file was shared is unknown${note}. Check ${check} before uploading again, so ` +
           "it isn't shared twice."
         );
       }
@@ -283,20 +310,21 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       const noTools = left?.policy && left.historyReadable !== false
         ? ' If this host does not offer that tool, ask someone in the conversation or whoever runs this host to check instead.' : '';
       return (
-        `${cause}, so whether the message was posted is unknown${note}. Check ${where} before posting again, so ` +
-        `it isn't posted twice.${noTools}`
+        `${cause}, so whether the message was posted is unknown${note}. Check ${check} before posting again, so ` +
+        `it isn't posted twice.${check === where ? noTools : ''}`
       );
     }
     // fetch_history leaves out a reply that wasn't also sent to the channel,
     // and only the agent knows whether the message it names is a thread reply.
     const where = "if it's in the channel itself, and fetch_thread does, with its thread's id, if it's a thread reply";
     if (call.tool === 'edit_message') {
-      return `${cause}, so whether the edit took is unknown${note}. fetch_history shows ${theMessage} as it is now ${where}.`;
+      return `${cause}, so whether the edit took is unknown${note}. ${hint(`fetch_history shows ${theMessage} as it is now ${where}.`, 'Ask someone with Slack access to check the message before retrying.', ['fetch_history', 'fetch_thread'])}`;
     }
     if (call.tool === 'delete_message') {
       return (
-        `${cause}, so whether ${theMessage} was deleted is unknown${note}. fetch_history shows whether it's still ` +
-        `there ${where}. Deleting it again is safe: once it's gone, Slack answers message_not_found.`
+        `${cause}, so whether ${theMessage} was deleted is unknown${note}. ` +
+        hint(`fetch_history shows whether it's still there ${where}. `, 'Ask someone with Slack access to check the message. ') +
+        "Deleting it again is safe: once it's gone, Slack answers message_not_found."
       );
     }
     return (
@@ -401,7 +429,10 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
           'connection to Slack.';
   }
   if (code === undefined) return !policyUploadDetail && isWrite && failedAccessAdmission(err) ? `${lead}: access could not be verified; no write was attempted. Check the reported cause before retrying.` : undefined;
-  const messageIds = call.tool === 'reply_message' || call.tool === 'fetch_thread' || call.tool === 'upload_file' ? PARENT_IDS : MESSAGE_IDS;
+  const parent = call.tool === 'reply_message' || call.tool === 'fetch_thread' || call.tool === 'upload_file';
+  const messageIds = hint(parent ? PARENT_IDS : MESSAGE_IDS, parent
+    ? `Copy a reply's thread=, or a message's own id= when it shows no thread=${readerIdSources(enabled, true)}`
+    : `Copy the message's own id= from where it arrived, or its messageId from the original sending tool's result when that result has one${readerIdSources(enabled, false)}`);
 
   // channels/publish names no message or thread itself: this server replies in
   // the thread of the last message from the conversation that the host took
@@ -412,10 +443,14 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
   // text says where one would go now rather than how long that lasts.
   if (call.tool === 'channels/publish' && THREAD_REFUSALS.has(code)) {
     return thread
-      ? `${lead}: this server replies in the thread of the last message from a conversation that reached you. ` +
+      ? guidance(`${lead}: this server replies in the thread of the last message from a conversation that reached you. ` +
           `Here that was the thread under message ${thread} in ${conversation}, and Slack refused it. ` +
-          `Another publish to ${conversation} now would go to the same thread. ` +
-          'send_message posts in the conversation itself, and reply_message under a message you choose.'
+          `Another publish to ${conversation} now would go to the same thread.`,
+          enabled('send_message') && enabled('reply_message')
+            ? 'send_message posts in the conversation itself, and reply_message under a message you choose.'
+            : enabled('send_message') ? 'send_message posts in the conversation itself.'
+              : enabled('reply_message') ? 'reply_message posts under a message you choose.'
+                : 'Someone with Slack access can post in the intended conversation or thread.')
       : undefined;
   }
 
@@ -427,15 +462,14 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
 
   switch (code) {
     case 'channel_not_found':
-      return (
+      return guidance(
         `${lead}: Slack doesn't know ${conversation}, or this bot can't see it. ${RECALLED}, or it's a ` +
-        "private conversation this bot isn't in. list_channels shows the conversations this bot can use, " +
-        'with their ids.'
+        "private conversation this bot isn't in.", hint('list_channels shows the conversations this bot can use, with their ids.', 'Copy channelId from an incoming channel message, or ask someone with Slack access for a channel ID this bot can use.')
       );
     case 'invalid_channel_id':
-      return (
-        `${lead}: ${channel ?? 'the conversation given'} isn't a Slack conversation id. ${RECALLED}. ` +
-        'list_channels shows the conversations this bot can use, with their ids.'
+      return guidance(
+        `${lead}: ${channel ?? 'the conversation given'} isn't a Slack conversation id. ${RECALLED}.`,
+        hint('list_channels shows the conversations this bot can use, with their ids.', 'Copy channelId from an incoming channel message, or ask someone with Slack access for a channel ID this bot can use.')
       );
     case 'not_in_channel':
       if (failedAccessAdmission(err)) {
@@ -472,14 +506,14 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       return `${lead}: ${ts} isn't a message id, ${TS_FORM}. ${messageIds}.`;
     case 'thread_not_found':
       if (!thread) return undefined;
-      return `${lead}: Slack has no thread under message ${thread} in ${conversation}. ${RECALLED}. ${PARENT_IDS}.`;
+      return `${lead}: Slack has no thread under message ${thread} in ${conversation}. ${RECALLED}. ${hint(PARENT_IDS, `Copy thread= from a reply, or id= from the parent message${readerIdSources(enabled, true)}`)}.`;
     case 'invalid_ts_latest':
     case 'invalid_ts_oldest': {
       const bound = code === 'invalid_ts_latest' ? 'latest' : 'oldest';
       const value = given(bound);
       return (
         `${lead}: ${bound}${value ? ` ${value}` : ''} isn't a message id, ${TS_FORM}. Take one from ` +
-        "fetch_history's ids, or from a message's id=."
+        hint("fetch_history's ids, or from a message's id=.", `a message's id=${readerIdSources(enabled, false)}.`)
       );
     }
     case 'cant_update_message':
@@ -489,14 +523,18 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
         `and ${theMessage} in ${conversation} isn't one of them. Calling again won't change that.`
       );
     case 'edit_window_closed':
-      return (
-        `${lead}: this workspace doesn't allow editing a message this old, and calling again won't change that. ` +
-        'To correct it, post a new message, or use reply_message with its id to put the correction under it.'
+      return guidance(
+        `${lead}: this workspace doesn't allow editing a message this old, and calling again won't change that.`,
+        enabled('send_message') && enabled('reply_message')
+          ? 'To correct it, post a new message, or use reply_message with its id to put the correction under it.'
+          : enabled('send_message') ? 'To correct it, post a new message with send_message.'
+            : enabled('reply_message') ? 'To correct it, use reply_message with its id to put the correction under it.'
+              : 'Someone with Slack access can post a correction.',
       );
     case 'msg_too_long':
       return call.tool === 'edit_message'
         ? `${lead}: Slack takes at most 4,000 characters of text in an edit, and this text is longer. Shorten ` +
-            'it, or edit in a shorter version and post the rest with reply_message.'
+            hint('it, or edit in a shorter version and post the rest with reply_message.', 'it.')
         : `${lead}: Slack refused the text as too long. Split it into shorter messages and send them in order.`;
     case 'invalid_name': {
       const emoji = given('emoji');
@@ -523,12 +561,11 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
       return call.tool === 'upload_file'
         ? `${lead}: ${conversation} takes messages only as thread replies. Pass messageId, the id of the message ` +
           'whose thread the file goes in.'
-        : `${lead}: ${conversation} takes messages only as thread replies. Use reply_message with the id of the ` +
-          "message you're answering.";
+        : guidance(`${lead}: ${conversation} takes messages only as thread replies.`, hint("Use reply_message with the id of the message you're answering.", "Someone with Slack access can reply in the thread."));
     case 'restricted_action_non_threadable_channel':
       return call.tool === 'upload_file'
         ? `${lead}: ${conversation} doesn't take thread replies. Upload without messageId instead.`
-        : `${lead}: ${conversation} doesn't take thread replies. Post with send_message instead.`;
+        : guidance(`${lead}: ${conversation} doesn't take thread replies.`, hint('Post with send_message instead.', 'Someone with Slack access can post in the conversation.'));
     case 'restricted_action':
     case 'restricted_action_read_only_channel':
     case 'restricted_action_thread_locked':
@@ -598,9 +635,8 @@ function explanation(err: unknown, call: SlackCall, policyUploadDetail = false):
             "the workspace's admins can."
         : undefined;
     case 'user_not_found':
-      return (
-        `${lead}: Slack has no user ${userId ?? 'by the id given'}. ${RECALLED}. find_user returns each ` +
-        "person's userId."
+      return guidance(
+        `${lead}: Slack has no user ${userId ?? 'by the id given'}. ${RECALLED}.`, hint("find_user returns each person's userId.", "Copy a uid: from a mention." + authorIdSource(enabled))
       );
     case 'user_not_visible':
       return (

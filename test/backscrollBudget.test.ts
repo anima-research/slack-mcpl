@@ -226,7 +226,7 @@ test('without backscrollLimit, SLACK_BACKSCROLL_LIMIT is read at the first addre
   assert.deepEqual(later.historyCalls, [{ channel: 'C1', limit: 7, latest: MENTION_EVENT.ts }]);
 });
 
-test('an explicit backscrollLimit is read at delivery, not when the server is built', async (t) => {
+test('an explicit backscrollLimit is fixed when the server is built; a later change to the options is not read', async (t) => {
   const { connectHost, fakeSlack, initialize, until, FULL_GRANT, MENTION_EVENT } = await import('./harness.js');
   const { method } = await import('@animalabs/mcpl-core');
   const { SlackMcplServer } = await import('../src/server.js');
@@ -240,7 +240,7 @@ test('an explicit backscrollLimit is read at delivery, not when the server is bu
   await until(() => h.hostSaw.some((r) => r.method === method.CHANNELS_REGISTER), 'registration');
   await socket.emitMessage(MENTION_EVENT);
   await until(() => h.hostSaw.some((r) => r.method === method.PUSH_EVENT), 'delivery');
-  assert.deepEqual(historyCalls, []);
+  assert.deepEqual(historyCalls, [{ channel: 'C1', limit: 7, latest: MENTION_EVENT.ts }]);
 });
 
 
