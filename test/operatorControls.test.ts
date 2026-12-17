@@ -284,6 +284,30 @@ test('index wires SLACK_DISABLED_TOOLS through to the stdio server', { timeout: 
   assert.match(stderr, /writes: anywhere; DMs: on; tools off: send_message, fetch_history\n/);
 });
 
+test('send_dm refuses a bot ID through the stdio server without claiming no reader is enabled', { timeout: 30_000 }, async t => {
+  const { args, options } = cliInvocation({
+    SLACK_BOT_MESSAGES: 'all', SLACK_DISABLED_TOOLS: 'reply_message,send_message,fetch_history',
+  }, true);
+  const child = spawn(process.execPath, args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+  const exited = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const host = McplConnection.fromStreams(child.stdout, child.stdin);
+  t.after(async () => { host.close(); child.kill(); await exited; });
+  await initialize({ host }, false);
+  const { tools } = await host.sendRequest('tools/list') as { tools: { name: string }[] };
+  assert.equal(tools.some(tool => tool.name === 'fetch_thread'), true);
+  assert.equal(tools.some(tool => tool.name === 'send_dm'), true);
+  const refused = await host.sendRequest('tools/call', {
+    name: 'send_dm', arguments: { userId: 'BOTHER', content: 'hi' },
+  }) as { isError?: boolean; content: { text: string }[] };
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0].text, 'Nothing was sent: this is a Slack bot ID, not a user ID for send_dm.');
+  child.stdin.end();
+  assert.deepEqual(await exited, [0, null], stderr);
+  assert.doesNotMatch(stderr, /Unexpected Slack API call/);
+});
+
 test('disabled reaction and deletion tools do not block automatic acknowledgements or host rollback', async t => {
   const fake = fakeSlack({ ackReaction: 'eyes' });
   const h = connectHost(new SlackMcplServer(fake.slack, { disabledTools: ['add_reaction', 'delete_message'] }));

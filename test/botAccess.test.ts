@@ -122,16 +122,17 @@ for (const [disabled, alternatives] of [
     'grant offers fetch_history, it can filter by this bot author ID.'],
   [['send_message', 'fetch_history'], ' If the source conversation is writable, use reply_message for a thread reply.'],
   [['reply_message', 'send_message'], ' If the host grant offers fetch_history, it can filter by this bot author ID.'],
-  [['reply_message', 'send_message', 'fetch_history'],
-    " No tool enabled on this host can reply in the source conversation or read this bot's messages."],
+  [['reply_message', 'send_message', 'fetch_history'], ''],
 ] as const) {
   test(`send_dm's bot-ID refusal names only enabled alternatives (disabled: ${disabled.join(', ') || 'none'})`, async () => {
     for (const legacy of [false, true]) {
       const f = accessFixture({ legacy, botMessages: 'all' });
       f.adapter.toolEnabled = name => !(disabled as readonly string[]).includes(name);
+      assert.equal(f.adapter.toolEnabled('fetch_thread'), true);
       await assert.rejects(f.adapter.sendDM('BOTHER', 'hi'), (err: Error) => {
         assert.equal(err.message, botDmRefused + alternatives);
         for (const tool of disabled) assert.doesNotMatch(err.message, new RegExp(`\\b${tool}\\b`));
+        assert.doesNotMatch(err.message, /No tool/);
         return true;
       });
       assert.deepEqual(f.methods(), [], 'nothing reaches Slack');

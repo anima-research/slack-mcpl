@@ -2449,7 +2449,7 @@ export class SlackAdapter {
       const alternatives = guidance(
         writes && `If the source conversation is writable, use ${writes}.`,
         this.hint('If the host grant offers fetch_history, it can filter by this bot author ID.'),
-      ) || "No tool enabled on this host can reply in the source conversation or read this bot's messages.";
+      );
       throw new (this.accessPolicy ? SlackAccessInputError : Error)(
         guidance('Nothing was sent: this is a Slack bot ID, not a user ID for send_dm.', alternatives));
     }
