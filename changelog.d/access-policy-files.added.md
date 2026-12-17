@@ -5,10 +5,13 @@
   deletion still removes the file from its other shares too. Unshared or unverifiable
   files are left for manual cleanup. Upload provenance is capped at 1000 entries;
   evicted entries also require manual cleanup. Checks cannot make concurrent unsharing atomic.
-  A download needs the conversation's metadata read grant and `files:read`, not its
-  history grant: a caller that knows a conversation ID and an associated file ID can
-  fetch that file even where `fetch_history`, `fetch_thread` and inbound delivery
-  are refused for missing history grants.
+  A download needs `files:read` and the conversation's admission. That admission is
+  normally its metadata read grant, not its history grant: a caller that knows a
+  conversation ID and an associated file ID can fetch that file even where
+  `fetch_history`, `fetch_thread` and inbound delivery are refused for missing
+  history grants. A public pin listed in `historyMembershipFallbackChannels` is
+  instead admitted by a fresh history proof while `channels:read` is absent, so
+  its download needs `channels:history` and `files:read`, not `channels:read`.
 
   ID-only `check_file_info` stubs may offer a fetch hint without known mode or
   fresh association, unless explicit unavailable markers veto the hint;

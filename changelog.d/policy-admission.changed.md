@@ -15,7 +15,7 @@
   healthy conversations after its scan. With joined-channel reads off, scans
   request only enabled DM types. With no enabled type there is nothing to list.
 - A final verification failure can drop delivery; a bounded transient fallback
-  is allowed only without a known lasting refusal or withdrawn grant. A refused
+  is allowed only without a known lasting refusal, private-pin veto or withdrawn grant. A refused
   acknowledgement cleanup can leave the reaction visible. Routine inbound
   admission failures are counted on stderr without message IDs; an admission
   failure that prevents adding an acknowledgement is logged per message.
