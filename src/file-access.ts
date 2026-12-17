@@ -94,12 +94,16 @@ export function policyFileRefs(files: unknown, channelId: string): PolicyFileRef
   }));
 }
 
-export function policyFileNote(ref: PolicyFileRef): string {
-  return `${nameShown(ref.name)}${ref.mimeType ? ` (${mimeShown(ref.mimeType)})` : ''}` + (ref.fileId
-    ? ` — fetch_attachment(${JSON.stringify({ channelId: ref.channelId, fileId: ref.fileId })})`
-    : ref.downloadUnavailable === 'files:read'
-      ? ' — not downloadable: required file access is missing or unverified. Ask whoever runs this host to restore file access, then re-read the message for a current attachment reference.'
-      : ' — not downloadable: file state or association is unavailable or unverified; ask its sender to share a supported file here, then re-read its message');
+/** With fetch_attachment disabled, every reference says only that its content
+ *  is unavailable here: no tool call, no URL, no advice to re-read. */
+export function policyFileNote(ref: PolicyFileRef, attachmentToolEnabled = true): string {
+  return `${nameShown(ref.name)}${ref.mimeType ? ` (${mimeShown(ref.mimeType)})` : ''}` + (!attachmentToolEnabled
+    ? ' — content unavailable through this server'
+    : ref.fileId
+      ? ` — fetch_attachment(${JSON.stringify({ channelId: ref.channelId, fileId: ref.fileId })})`
+      : ref.downloadUnavailable === 'files:read'
+        ? ' — not downloadable: required file access is missing or unverified. Ask whoever runs this host to restore file access, then re-read the message for a current attachment reference.'
+        : ' — not downloadable: file state or association is unavailable or unverified; ask its sender to share a supported file here, then re-read its message');
 }
 
 /** Legacy attachments can carry unrelated channelId metadata; existing URL/path
