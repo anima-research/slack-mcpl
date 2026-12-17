@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { cliInvocation } from './cliHarness.js';
+import { toolDefinitions } from '../src/tools.js';
 import { startupSettings } from '../src/config.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -9,7 +11,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 /** Start the CLI as an operator would, with tokens Slack would reject, so
  *  whatever it reports instead of an API error was checked before connecting.
  *  The test's own SLACK_* variables are left out. */
-function startWith(vars: Record<string, string>, auth?: Record<string, unknown>) {
+function startWithAuth(vars: Record<string, string>, auth?: Record<string, unknown>) {
   // Preload production clients with a local auth answer. Any unexpected Web API
   // call fails rather than contacting Slack; no Socket Mode connection starts.
   const preload = auth === undefined ? [] : ['--import', 'data:text/javascript,' + encodeURIComponent(`
@@ -38,10 +40,29 @@ function startWith(vars: Record<string, string>, auth?: Record<string, unknown>)
   });
 }
 
+/** Start the CLI with no inherited SLACK_* settings or real Slack traffic. */
+function startWith(vars: Record<string, string>, allowSlackStartup = false) {
+  const { args, options } = cliInvocation(vars, allowSlackStartup);
+  return spawnSync(process.execPath, args, { ...options, input: '', encoding: 'utf8' });
+}
+
 test('a bad switch stops startup with one line, before Slack is contacted', () => {
   const run = startWith({ SLACK_DISABLE_DMS: 'maybe' });
   assert.equal(run.status, 1);
   assert.equal(run.stderr, 'SLACK_DISABLE_DMS must be true or false, got "maybe"\n');
+});
+
+test('index refuses a bad disabled tool on one line before contacting Slack', () => {
+  const run = startWith({ SLACK_DISABLED_TOOLS: 'send_message,bad\nname' });
+  assert.equal(run.status, 1, run.stderr);
+  assert.equal(run.stdout, '');
+  assert.equal(run.stderr, `SLACK_DISABLED_TOOLS names an unknown tool: "bad\\nname"; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}\n`);
+});
+
+test('startup logs that no tools are disabled by default', () => {
+  const run = startWith({}, true);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /writes: anywhere; DMs: on; tools off: none\n/);
 });
 
 test('startup refuses a missing mode, missing tokens and an empty SLACK_SEND_CHANNELS, each with its own line', () => {
@@ -67,6 +88,7 @@ test('startup reads every setting from the command line and the environment', ()
     SLACK_DISABLE_DMS: 'yes',
     SLACK_SUBSCRIBE_MEMBER_CHANNELS: '1',
     SLACK_ACK_REACTION: ':eyes:',
+    SLACK_DISABLED_TOOLS: 'send_dm,upload_file',
   };
   assert.deepEqual(startupSettings(['--tcp', '4100'], env), {
     settings: {
@@ -76,6 +98,7 @@ test('startup reads every setting from the command line and the environment', ()
       appToken: 'xapp-1',
       dmUsers: ['U1', 'U2'],
       sendChannels: ['C1', 'C2'],
+      disabledTools: ['send_dm', 'upload_file'],
       disableDms: true,
       subscribeMemberChannels: true,
       ackReaction: 'eyes',
@@ -118,7 +141,7 @@ test('a SLACK_DM_USERS that names no user is refused with one line, DMs on or of
 });
 
 test('invalid bot policy stops startup with one line before connecting', () => {
-  const run = startWith({ SLACK_BOT_MESSAGES: 'true' });
+  const run = startWithAuth({ SLACK_BOT_MESSAGES: 'true' });
   assert.equal(run.status, 1);
   assert.equal(run.stdout, '');
   assert.equal(run.stderr, 'SLACK_BOT_MESSAGES must be all or a comma-separated list of bot/user IDs; invalid entry 1: expected a bot/user ID; use uppercase B/U/W-prefixed IDs (for example B123 or U456), or unset it to restore the legacy bot-event filter\n');
@@ -126,7 +149,7 @@ test('invalid bot policy stops startup with one line before connecting', () => {
 
 test('missing bot self identity gives an actionable one-line startup refusal', () => {
   for (const auth of [{ ok: true, user_id: 'UBOT' }, { ok: true, bot_id: 'BSELF' }]) {
-    const run = startWith({ SLACK_BOT_MESSAGES: 'all' }, auth);
+    const run = startWithAuth({ SLACK_BOT_MESSAGES: 'all' }, auth);
     assert.equal(run.status, 1);
     assert.equal(run.stdout, '');
     assert.match(run.stderr, /auth\.test.*bot_id.*user_id/);
@@ -142,9 +165,18 @@ test('startup policy log preserves unset output and reports opted-in policies', 
     [{ SLACK_BOT_MESSAGES: 'all' }, 'bot messages: all'],
     [{ SLACK_BOT_MESSAGES: 'B1,U2' }, 'bot messages: only B1, U2'],
   ] as const) {
-    const run = startWith(vars, { ok: true, user_id: 'UBOT', bot_id: 'BSELF', team: 'example' });
+    const run = startWithAuth(vars, { ok: true, user_id: 'UBOT', bot_id: 'BSELF', team: 'example' });
     assert.equal(run.status, 0, run.stderr);
     assert.ok(run.stderr.includes(expected), run.stderr);
     if (!vars.SLACK_BOT_MESSAGES) assert.ok(!run.stderr.includes('bot messages:'), run.stderr);
+  }
+});
+
+test('empty disabled-tools restrictions fail before contacting Slack', () => {
+  for (const raw of ['', ' , \t, ']) {
+    const run = startWith({ SLACK_DISABLED_TOOLS: raw });
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(run.stderr, `SLACK_DISABLED_TOOLS is set but names no tool: ${JSON.stringify(raw)}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}\n`);
   }
 });

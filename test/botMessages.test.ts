@@ -89,7 +89,7 @@ test('startup policy and authenticated bot ID reach the Socket Mode self-filter'
 });
 
 test('messaging ontology declares the bot sender tag', () => {
-  assert.ok(buildFeatureSets(false, true)[MESSAGING_FEATURE_SET].tagOntology!.coreTags?.includes('chat:from-bot'));
+  assert.ok(buildFeatureSets(false, [], true)[MESSAGING_FEATURE_SET].tagOntology!.coreTags?.includes('chat:from-bot'));
 });
 
 test('Socket Mode user-only sender cannot bypass a list after a real Slack refusal', async (t) => {

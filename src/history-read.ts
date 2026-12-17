@@ -12,6 +12,7 @@ import { SLACK_TS, isSlackTimestamp } from './pagination.js';
 import { formatSlackText, type SlackHistoryMessage } from './content.js';
 import { mimeShown, nameShown, toolResultJson, urlShown } from './framing.js';
 import { isNearMiss } from './near-miss.js';
+import { toolHint } from './tool-guidance.js';
 import type { HistoryMessage } from './slack-adapter.js';
 
 type Kind = 'history' | 'thread';
@@ -51,6 +52,27 @@ export const CHANNEL_IDS = "Take it from the message's channelId=, or list_chann
 export const PARENT_IDS =
   "Pass the thread's parent id: a reply's thread=, a message's own id= when it shows no thread=, or a message's rootTs in " +
   'fetch_history or fetch_thread results';
+/** The read tools still enabled, whose results show messages' ids and authorIds. */
+export function enabledReaders(enabled: (name: string) => boolean): string[] {
+  return ['fetch_history', 'fetch_thread'].filter(enabled);
+}
+/** The id sources guidance falls back to when the operator disabled a tool its
+ *  usual text names: each read tool still enabled, on its own, so disabling one
+ *  leaves the other named. A thread parent's id is a message's rootTs in
+ *  either read's results; any message's id is in fetch_history's results, and
+ *  a reply's in fetch_thread's. Empty when both are disabled. */
+export function readerIdSources(enabled: (name: string) => boolean, parent: boolean): string {
+  const readers = enabledReaders(enabled);
+  if (parent) return readers.length ? `, or a message's rootTs in ${readers.join(' or ')} results` : '';
+  const sources = readers.map(name => name === 'fetch_history' ? "fetch_history's ids" : "fetch_thread's ids for a thread's replies");
+  return sources.length ? `, or take it from ${sources.join(' or ')}` : '';
+}
+/** Where a user's id comes from besides a mention, for guidance that can't
+ *  name find_user: a message's authorId in each enabled read's results. */
+export function authorIdSource(enabled: (name: string) => boolean): string {
+  const readers = enabledReaders(enabled);
+  return readers.length ? ` Or copy a message's authorId from ${readers.join(' or ')} results.` : '';
+}
 /** What an answer this server can't read means for calling again. */
 const UNREADABLE = "Calling again may work; if it fails the same way, this server can't read Slack's answer for this range.";
 
@@ -124,15 +146,15 @@ export function refuseUnknownArguments(args: Record<string, unknown>, kind: Kind
 
 /** A read's arguments, checked before Slack is asked. */
 export type ReadOptions = ReturnType<typeof readOptions>;
-export function readOptions(args: Record<string, unknown>, kind: Kind, channelId: string, threadTs?: string) {
+export function readOptions(args: Record<string, unknown>, kind: Kind, channelId: string, threadTs?: string, toolEnabled: (name: string) => boolean = () => true) {
   refuseUnknownArguments(args, kind);
   if (!/^[CGD][A-Z0-9]+$/.test(channelId)) {
     throw refused(
       `channelId must be a Slack conversation id, such as C0123456789, and this call passed ${passed(channelId)}. ` +
-        `${CHANNEL_IDS}.`,
+        `${toolHint(CHANNEL_IDS, toolEnabled, "Copy channelId= from an incoming message")}.`,
     );
   }
-  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${PARENT_IDS}.`);
+  if (kind === 'thread') timestamp(threadTs, 'threadTs', `${toolHint(PARENT_IDS, toolEnabled, `Copy thread= from a reply, or id= from its parent${readerIdSources(toolEnabled, true)}`)}.`);
   const limits = {} as Record<keyof typeof READ_LIMITS, number>;
   for (const [name, bounds] of Object.entries(READ_LIMITS)) {
     const value = args[name] === undefined
@@ -143,7 +165,8 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
     }
     limits[name as keyof typeof READ_LIMITS] = value;
   }
-  const bound = "Take one from fetch_history's ids, or from a message's id=.";
+  const bound = toolHint("Take one from fetch_history's ids, or from a message's id=.", toolEnabled,
+    `Take one from a message's own id=${readerIdSources(toolEnabled, false)}.`);
   const oldest = args.oldest === undefined ? undefined : timestamp(args.oldest, 'oldest', bound);
   const latest = args.latest === undefined ? undefined : timestamp(args.latest, 'latest', bound);
   if (oldest && latest && compareTs(oldest, latest) >= 0) throw refused('oldest must precede latest.');
@@ -157,8 +180,8 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
     const ids = args.authorIds;
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > 50) {
       throw refused(
-        "authorIds must contain 1 to 50 Slack user or bot IDs, as a message's authorId or authorBotId gives them, or find_user's " +
-          'userId.',
+        toolHint("authorIds must contain 1 to 50 Slack user or bot IDs, as a message's authorId or authorBotId gives them, or find_user's " +
+          'userId.', toolEnabled, "authorIds must contain 1 to 50 Slack user or bot IDs, from a message's authorId or authorBotId."),
       );
     }
     // The first malformed entry, by its place, so a call that passes many can
@@ -166,8 +189,9 @@ export function readOptions(args: Record<string, unknown>, kind: Kind, channelId
     const bad = ids.findIndex((id) => typeof id !== 'string' || !AUTHOR_ID.test(id));
     if (bad >= 0) {
       throw refused(
-        `authorIds[${bad}] must be a Slack user or bot ID, as a message's authorId or authorBotId gives it, or find_user's ` +
-          `userId, and this call passed ${passed(ids[bad])}.`,
+        toolHint(`authorIds[${bad}] must be a Slack user or bot ID, as a message's authorId or authorBotId gives it, or find_user's ` +
+          'userId', toolEnabled,
+          `authorIds[${bad}] must be a Slack user or bot ID, from a message's authorId or authorBotId`) + `, and this call passed ${passed(ids[bad])}.`,
       );
     }
   }
@@ -223,7 +247,7 @@ function cursorPosition(cursor: unknown, queryHash: string): string {
  *  references. Without it, an attachment with extra channelId metadata stays
  *  legacy; with it, a URL-less attachment that has a channelId renders as a
  *  policy reference (a "not downloadable" note when it has no file ID). */
-export function historyRecord(m: HistoryMessage, policyAttachments = false) {
+export function historyRecord(m: HistoryMessage, policyAttachments = false, attachmentToolEnabled = true) {
   return {
     id: m.id,
     ...(m.authorId ? { authorId: m.authorId } : {}),
@@ -237,7 +261,7 @@ export function historyRecord(m: HistoryMessage, policyAttachments = false) {
     ...(m.attachments.length > 0
       ? {
           attachments: m.attachments.map((a) =>
-            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — fetchable via fetch_attachment: ${urlShown(a.url)}` : ''}`,
+            policyAttachments && isPolicyFileRef(a) ? policyFileNote(a, attachmentToolEnabled) : `${nameShown(a.name)}${a.mimeType ? ` (${mimeShown(a.mimeType)})` : ''}${a.url ? ` — ${attachmentToolEnabled ? 'fetchable via fetch_attachment' : 'attachment URL (content unavailable through this server)'}: ${urlShown(a.url)}` : ''}`,
           ),
         }
       : {}),
@@ -267,6 +291,7 @@ export interface ReadSource {
   page(at: string | undefined, limit: number): Promise<{ messages?: unknown; has_more?: unknown; response_metadata?: unknown }>;
   shape(messages: SlackHistoryMessage[]): Promise<HistoryMessage[]>;
   writable: boolean;
+  attachmentToolEnabled?: boolean;
   stopped(err: unknown): ReadStop | undefined;
   /** Explicit-policy reads render policy file references and omit shared message bodies. */
   policyAttachments?: boolean;
@@ -380,7 +405,7 @@ export async function readBounded(opts: ReadOptions, source: ReadSource): Promis
         if (scanned >= opts.maxScanned) { stopReason = 'scan_limit'; break pages; }
         const record = shaped.get(m);
         if (record) {
-          const returned = historyRecord(record, source.policyAttachments);
+          const returned = historyRecord(record, source.policyAttachments, source.attachmentToolEnabled);
           const bytes = Buffer.byteLength(toolResultJson(returned));
           if (skeleton + recordBytes + records.length + bytes > opts.maxBytes) {
             // Held back whole, and neither scanned nor matched here: the

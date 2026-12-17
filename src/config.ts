@@ -1,5 +1,6 @@
 import { paginationSettings, PAGE_SETTINGS, type PaginationLimits } from './pagination.js';
 import { parseAccessPolicy, type SlackAccessPolicyConfig } from './access-policy.js';
+import { toolDefinitions, validateDisabledTools } from './tools.js';
 import { SLACK_ID } from './slack-angle.js';
 
 const BOT_MESSAGE_ID = new RegExp(`^[BUW]${SLACK_ID}$`);
@@ -29,6 +30,8 @@ export interface StartupSettings {
   appToken: string;
   dmUsers: string[] | undefined;
   sendChannels: string[] | undefined;
+  /** Present only when SLACK_DISABLED_TOOLS is set, which then names at least one tool. */
+  disabledTools?: string[];
   disableDms: boolean;
   subscribeMemberChannels: boolean;
   ackReaction: string | undefined;
@@ -86,6 +89,16 @@ export function startupSettings(
         `invalid entry ${bad + 1}: ${ids[bad] ? 'expected a bot/user ID' : 'empty entry'}; use uppercase B/U/W-prefixed IDs (for example B123 or U456), or unset it to restore the legacy bot-event filter` };
     }
   }
+  const disabledTools = [...new Set(list(env.SLACK_DISABLED_TOOLS) ?? [])];
+  if (env.SLACK_DISABLED_TOOLS !== undefined && disabledTools.length === 0) {
+    // With a policy, refusals never echo values (as for the switches below).
+    return { refusal: `SLACK_DISABLED_TOOLS is set but names no tool${accessPolicy ? '; value omitted' : `: ${JSON.stringify(env.SLACK_DISABLED_TOOLS)}`}; unset it so this setting disables no tool; tools are ${toolDefinitions.map(tool => tool.name).join(', ')}` };
+  }
+  try {
+    validateDisabledTools(disabledTools);
+  } catch (err) {
+    return { refusal: accessPolicy ? (err as Error).message.replace(/: ".*"; tools are /s, '; value omitted; tools are ') : (err as Error).message };
+  }
   let disableDms: boolean;
   let subscribeMemberChannels: boolean;
   try {
@@ -97,7 +110,7 @@ export function startupSettings(
   }
   const ackReaction = env.SLACK_ACK_REACTION?.replace(/:/g, '').trim() || undefined;
   return {
-    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, disableDms, subscribeMemberChannels, ackReaction, botMessages,
+    settings: { ...(Object.values(PAGE_SETTINGS).some(name => env[name] !== undefined) ? { pagination } : {}), useStdio, tcpPort, botToken, appToken, dmUsers, sendChannels, ...(env.SLACK_DISABLED_TOOLS !== undefined ? { disabledTools } : {}), disableDms, subscribeMemberChannels, ackReaction, botMessages,
       ...(accessPolicy ? { accessPolicy } : {}) },
   };
 }
