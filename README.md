@@ -76,13 +76,13 @@ that grant arrives; plain MCP tool calls are unaffected.
 
 ## Tools
 
-`send_message`, `reply_message`, `upload_file`, `send_dm`, `add_reaction`,
+`send_message`, `reply_message`, `upload_file`, `send_dm`, `add_reaction`, `remove_reaction`,
 `edit_message`, `delete_message`, `list_channels`, `refresh_channels`, `fetch_history`,
 `fetch_thread`, `find_user`, `fetch_attachment`, `subscribe_channel`,
 `unsubscribe_channel`, `list_subscriptions`.
 
 Feature sets: `slack.messaging` (rollback-capable; `send_message`,
-`reply_message`, `upload_file`, `send_dm`, `add_reaction`, `edit_message`, `delete_message`,
+`reply_message`, `upload_file`, `send_dm`, `add_reaction`, `remove_reaction`, `edit_message`, `delete_message`,
 plus push events and `channels/incoming` delivery),
 `slack.history` (`fetch_history`, `fetch_thread`, `fetch_attachment`),
 `slack.subscriptions` (`subscribe_channel`, `unsubscribe_channel`,
@@ -104,6 +104,63 @@ capabilities, not feature-set selection.
 
 The host receives each reply once, through `channels/publish`. The server
 does not declare `channels.streaming`.
+
+## Reactions
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `add_reaction` | `channelId`, `messageId`, `emoji` | Add this bot's reaction; an existing own reaction changes nothing except that adding the configured ACK emoji adopts it on success or already_reacted, cancelling unsent cleanup and retries (not a removal already sent). |
+| `remove_reaction` | `channelId`, `messageId`, `emoji` | Remove only this bot's reaction; an absent own reaction succeeds with "Nothing changed: message X has no &lt;emoji&gt; reaction from this bot". |
+
+Both belong to `slack.messaging`, use `reactions:write`, accept emoji names
+with or without colons, and enforce the same send-list and DM restrictions.
+Like additions, removals are not undone by rollback.
+
+When `SLACK_ACK_REACTION` is set, that emoji is added automatically while a
+message is being handled and removed after the bot's next confirmed post in
+that conversation (or on expiry/rejection/shutdown). It appears in reads as
+a normal reaction, with `own: true` when Slack's user list includes the known
+bot ID; ownership is omitted when the bot ID is unknown or the list is
+incomplete and omits the bot. The read and reaction
+tool descriptions name the configured emoji. If the agent adds it itself,
+success or `already_reacted` adopts the reaction and cancels unsent automatic cleanup and retries, not a removal already sent.
+Failed adds do not adopt. Redelivery cannot recreate cleanup for that message for
+10 minutes in this process only (not across restarts), even if cleanup had already finished. Adding waits for a pending
+ACK add and any in-flight removal. An ACK put on the message once that add has
+gone to Slack starts no cleanup until Slack answers the add.
+
+Removing the configured ACK emoji waits for a pending ACK add; success or
+`no_reaction` retires that message's pending cleanup. If an automatic cleanup already in progress confirms
+removal (or `no_reaction`) while the tool waits, it does not send a second
+`reactions.remove`. Without an access policy it returns the same successful
+"Nothing changed: message X has no &lt;emoji&gt; reaction from this bot" with no
+further Slack call; with one, it first checks admission again (which can call
+Slack, for example `conversations.info`) and reports a refusal as an error.
+That result describes the absence the cleanup confirmed, not a later add. If cleanup instead gives up after a failure, or an explicit add
+adopted the reaction while that removal was in flight, the tool makes its own removal attempt and reports Slack's answer.
+While automatic ACK cleanup is pending, manual removals share its five-attempt budget: transient
+failures retry after one minute; terminal refusals, shutdown and the fifth
+failure retire cleanup. Other emojis and other messages' ACKs are unchanged.
+
+`fetch_history` and `fetch_thread` include `reactions` on messages with reactions:
+`[{"name":"eyes","count":2,"own":true}]`. `count` is Slack's count, not the
+length of its potentially partial user list. `own: true` means that list includes
+this bot's user ID; `own: false` is emitted only when the bot is absent from a
+complete list. `own` is omitted when membership is unknown (a truncated or
+missing list without the bot, insufficient valid metadata, or unknown bot ID).
+Malformed reaction entries are skipped; invalid counts are omitted. Only the first 20 valid reactions in
+Slack's order are listed per message; `reactionsOmitted` gives the number of
+valid reactions left out, when any.
+These fields count against `maxBytes`. Messages without reactions have no
+new fields. Live incoming messages and first-interaction backscroll stay unchanged.
+
+No `reactions:read` scope or extra API call is needed: the existing
+[history response includes reactions](https://docs.slack.dev/reference/methods/conversations.history/#message-types),
+and [history](https://docs.slack.dev/reference/methods/conversations.history/) and
+[thread replies](https://docs.slack.dev/reference/methods/conversations.replies/)
+use the conversation's `*:history` scope. The manifest already grants
+`reactions:write`, the scope required by
+[reactions.remove](https://docs.slack.dev/reference/methods/reactions.remove/).
 
 ## Upload a file
 
@@ -491,7 +548,7 @@ Switches take `true`/`false` (also `1`/`0`, `yes`/`no`); any other value stops t
 | `SLACK_SUBSCRIBE_MEMBER_CHANNELS` | no | `true` makes ambient messages from member channels eligible, subject to access admission and successful delivery; membership alone does not bypass policy. `unsubscribe_channel` then mutes a conversation (`subscribe_channel` unmutes it) and `list_subscriptions` lists the muted ones. Takes `true` or `false` (also `1`/`0`, `yes`/`no`); unset is off, and any other value, empty included, stops startup |
 | `SLACK_DISABLED_TOOLS` | no | Comma-separated exact tool names, e.g. `SLACK_DISABLED_TOOLS=send_dm,upload_file`, to hide from `tools/list` and refuse on direct calls in MCP and MCPL. Any tool can be disabled; grants do not override this setting. Whitespace and empty entries are ignored; unset disables nothing, but a set value naming no tool stops startup. Unknown names stop startup with a diagnostic naming the bad value (with an access policy the value is omitted); the effective disabled set is logged. Every `tools/call` is affected, whether sent by an agent or a host. Server-initiated Slack operations and non-tool host protocol requests (including automatic backscroll, acknowledgement reactions, MCPL `channels/publish` and `state/rollback`) are not directly blocked. Rollback advice follows this setting: with `delete_message`, `fetch_history` or `fetch_thread` disabled, it asks someone with Slack access to check for each post or upload comment it can't identify, and says not to delete messages on the strength of that notice. Disabling all messaging tools removes messaging's tools-capability requirement. Disabling either `subscribe_channel` or `unsubscribe_channel` also prevents new auto-subscriptions on mentions (and their subscription note); existing subscriptions and member-channel delivery stay unchanged. Mentions and DMs are unaffected by this setting. Use conversation/DM controls for operation-wide restrictions. Tool descriptions and schemas are static and may cross-reference disabled tools. The offered listing reflects this setting; a host's grant can still refuse a listed tool. Connectome-host operators can also filter tools with the host-side `disabledTools`/`enabledTools` settings |
 | `SLACK_DISABLE_DMS` | no | `true` drops incoming DMs and group DMs, refuses every write to them and both history reads on them, and leaves them out of `conversations.list`, so they are neither listed nor registered; `send_dm` is not offered. Only a conversation Slack confirms as a channel passes: a group DM ID looks like a channel ID, and a user ID posts into that user's DM. An unknown ID is asked about until Slack confirms it. One Slack won't describe is refused; when the question can't be answered just now (a rate limit, a failure on the way or on Slack's side, or too little of the call's time), nothing is written, and the error says why and that the call can be made again. Without an access policy, incoming events pass only when Slack marks them `channel` or `group`; policy mode instead uses fresh conversation metadata. Takes `true` or `false` (also `1`/`0`, `yes`/`no`); unset is off, and any other value, empty included, stops startup |
-| `SLACK_ACK_REACTION` | no | Emoji name (e.g. `eyes`) put on a message that addresses the bot. It means "received": it is removed at the bot's next post in that conversation that Slack confirms, after 10 minutes, or cleanup is requested at once if the host does not accept the message. Under a policy, adding it needs fresh write admission and reactions:write; cleanup also needs admission and may leave the reaction visible if refused. A removal that fails in a way that can pass (a rate limit, an HTTP error, a network failure, or Slack's own failure such as `internal_error`) is tried again every minute, up to 5 tries in all; one Slack refuses is dropped. An add that fails isn't tried again. One that may have landed is removed as usual: `already_reacted` says it's there, and Slack's failure while handling it (`internal_error`, `fatal_error`, `service_unavailable`), an HTTP error, an answer not in Slack's form or one the client can't read, or a failure in transit after the request may have reached Slack leaves it unknown. One Slack refused, rate-limited or received only in part (`request_timeout`), one whose connection was never made, and one this server refused itself, such as outside `SLACK_SEND_CHANNELS`, isn't there. On SIGTERM, SIGINT or the host closing stdin, pending reactions are removed (5 s at most); a crash cannot, so removal is best-effort. For a typing signal see **Typing** above. |
+| `SLACK_ACK_REACTION` | no | Emoji name (e.g. `eyes`) put on a message that addresses the bot. It means "received": it is removed at the bot's next post in that conversation that Slack confirms, after 10 minutes, or cleanup is requested at once if the host does not accept the message. Under a policy, adding it needs fresh write admission and reactions:write; cleanup also needs admission and may leave the reaction visible if refused. A removal that fails in a way that can pass (a rate limit, an HTTP error, a network failure, or Slack's own failure such as `internal_error`) is tried again every minute, up to 5 tries in all; one Slack refuses is dropped. Adding the configured ACK emoji explicitly adopts it on success or `already_reacted` and cancels unsent automatic cleanup and retries, not a removal already sent. Failed explicit adds do not adopt. Redelivery protection lasts 10 minutes in this process only, not across restarts. An add that fails isn't tried again. One that may have landed is removed as usual: `already_reacted` says it's there, and Slack's failure while handling it (`internal_error`, `fatal_error`, `service_unavailable`), an HTTP error, an answer not in Slack's form or one the client can't read, or a failure in transit after the request may have reached Slack leaves it unknown. One Slack refused, rate-limited or received only in part (`request_timeout`), one whose connection was never made, and one this server refused itself, such as outside `SLACK_SEND_CHANNELS`, isn't there. On SIGTERM, SIGINT or the host closing stdin, pending reactions are removed (5 s at most); a crash cannot, so removal is best-effort. For a typing signal see **Typing** above. |
 | `SLACK_SUBSCRIPTIONS_FILE` | no | JSON file persisting ambient subscriptions across restarts: an array of IDs, or `{subscribed, muted}` while anything is muted (older versions read the object form as empty). Disabling subscription tools does not clear saved state. To reverse a subscription change, re-enable the opposite tool, or stop the server and edit this file before restarting: undo subscribe by removing the ID from `subscribed` (default mode) or adding it to `muted` (member-channel mode); undo unsubscribe by adding it to `subscribed` or removing it from `muted`, respectively. For an array-form file, edit the array directly in default mode; to add a member-channel mute, convert e.g. `["C1"]` to `{"subscribed":["C1"],"muted":["C2"]}`, preserving all subscribed IDs. Without this file, state lasts only until restart |
 | `SLACK_BACKSCROLL_LIMIT` | no | Messages fetched for an addressed interaction before host acceptance when no accepted interaction has recorded a watermark (rejection can therefore discard fetched backscroll; an accepted ambient message prevents later initial backscroll; default 50; accepts decimal integers in [1, 1,000] with optional surrounding whitespace and an optional leading `+`, otherwise falls back to 50); shown in a newest contiguous window within 32 KiB including framing, in-position omission placeholders and a leading summary for older messages that cannot fit |
 | `SLACK_CONVERSATION_PAGE_LIMIT` | no | Maximum Slack pages per conversation listing (default 1000; range 1–10000). An invalid value stops startup; see [Bounded pagination](#bounded-pagination) |
@@ -672,7 +729,9 @@ page ceiling can end a cycle with an explicit incomplete result.
 
 With no access policy, these bounds change the following results from main's;
 other listing, directory and history results keep main's API, tool-text and
-log bytes:
+log bytes, except that `fetch_history`, `fetch_thread` and the adapter's
+`fetchHistory` now include the `reactions`/`reactionsOmitted` fields described
+earlier in this README:
 
 - `list_channels`: when `conversations.list` still offers a next cursor after
   `SLACK_CONVERSATION_PAGE_LIMIT` pages, the rows found so far come back with an
