@@ -113,3 +113,28 @@ test('a verified unlisted user-only bot is refused before policy admission work'
   assert.deepEqual(f.methods(), ['info'], 'a known unlisted bot spends no further admission lookup');
   assert.equal(received.length, 0);
 });
+
+const botDmRefused = 'Nothing was sent: this is a Slack bot ID, not a user ID for send_dm.';
+for (const [disabled, alternatives] of [
+  [[], ' If the source conversation is writable, use reply_message for a thread reply or send_message for a top-level ' +
+    'post. If the host grant offers fetch_history, it can filter by this bot author ID.'],
+  [['reply_message'], ' If the source conversation is writable, use send_message for a top-level post. If the host ' +
+    'grant offers fetch_history, it can filter by this bot author ID.'],
+  [['send_message', 'fetch_history'], ' If the source conversation is writable, use reply_message for a thread reply.'],
+  [['reply_message', 'send_message'], ' If the host grant offers fetch_history, it can filter by this bot author ID.'],
+  [['reply_message', 'send_message', 'fetch_history'],
+    " No tool enabled on this host can reply in the source conversation or read this bot's messages."],
+] as const) {
+  test(`send_dm's bot-ID refusal names only enabled alternatives (disabled: ${disabled.join(', ') || 'none'})`, async () => {
+    for (const legacy of [false, true]) {
+      const f = accessFixture({ legacy, botMessages: 'all' });
+      f.adapter.toolEnabled = name => !(disabled as readonly string[]).includes(name);
+      await assert.rejects(f.adapter.sendDM('BOTHER', 'hi'), (err: Error) => {
+        assert.equal(err.message, botDmRefused + alternatives);
+        for (const tool of disabled) assert.doesNotMatch(err.message, new RegExp(`\\b${tool}\\b`));
+        return true;
+      });
+      assert.deepEqual(f.methods(), [], 'nothing reaches Slack');
+    }
+  });
+}

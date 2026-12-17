@@ -2444,7 +2444,14 @@ export class SlackAdapter {
 
   private assertNotBotDmTarget(userId: string): void {
     if (this.botMessages && /^B[A-Z0-9]+$/.test(userId)) {
-      throw new (this.accessPolicy ? SlackAccessInputError : Error)('Nothing was sent: this is a Slack bot ID, not a user ID for send_dm. If the source conversation is writable, use reply_message for a thread reply or send_message for a top-level post. If the host grant offers fetch_history, it can filter by this bot author ID.');
+      const writes = [['reply_message', 'for a thread reply'], ['send_message', 'for a top-level post']]
+        .filter(([tool]) => this.toolEnabled(tool)).map(([tool, use]) => `${tool} ${use}`).join(' or ');
+      const alternatives = guidance(
+        writes && `If the source conversation is writable, use ${writes}.`,
+        this.hint('If the host grant offers fetch_history, it can filter by this bot author ID.'),
+      ) || "No tool enabled on this host can reply in the source conversation or read this bot's messages.";
+      throw new (this.accessPolicy ? SlackAccessInputError : Error)(
+        guidance('Nothing was sent: this is a Slack bot ID, not a user ID for send_dm.', alternatives));
     }
   }
 
